@@ -301,7 +301,8 @@ pub fn open() {
         gif_fps: TextInput::new(s.recording.gif_fps.to_string(), "15", true, false),
         gif_max: TextInput::new(s.recording.gif_max_seconds.to_string(), "60", true, false),
         rec_cursor: s.recording.cursor,
-        start_with_windows: s.integration.start_with_windows,
+        // The real state: the installer or Task Manager may have changed it.
+        start_with_windows: crate::integration::start_with_windows_enabled(),
         context_menu: s.integration.context_menu,
         update_check: s.integration.update_check,
         repo: TextInput::new(s.integration.update_repo.clone(), "owner/repo", false, false),

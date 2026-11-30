@@ -5,6 +5,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Added
+- **"Start Snap It when I sign in" in the installers.** The setup .exe and the .msi both offer it
+  next to "Create a desktop shortcut" (off by default). It makes the same Startup shortcut as the
+  "Start with Windows" toggle in Settings, so Snap It appears in Settings > Apps > Startup and Task
+  Manager, and the toggle shows it as on.
+
+
+### Fixed
+- Exiting Snap It after a long session could leave `snapit.exe` running for minutes without a tray
+  icon, so installers and the next launch had to wait for it. It now ends as soon as its own
+  shutdown is done.
+- Upgrading with the .msi no longer turns off "Start with Windows": the box is ticked already when
+  the shortcut exists.
+- Ticking the installer option re-enables Snap It even if it had been switched off in Task Manager.
+- The "Start with Windows" toggle in Settings and the welcome screen now shows whether Snap It will
+  really start at sign-in, including when it was switched off in Task Manager or Settings > Apps >
+  Startup. Turning the toggle on again re-enables it there too. Saving Settings no longer changes
+  the startup shortcut unless you flipped the toggle.
 
 ## [0.9.1] - 2026-11-28
 ### Changed

@@ -32,7 +32,7 @@ use windows::core::{w, Result, HSTRING};
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, ReleaseMutex, TerminateProcess};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
     KillTimer, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW,
@@ -346,6 +346,17 @@ fn main() -> Result<()> {
 
     let bindings = app::with(|s| std::mem::take(&mut s.bindings));
     hotkeys::unregister_all(hwnd, &bindings);
+
+    // Snap It's own shutdown is complete: tray icon removed, hotkeys released, settings and
+    // history written, clipboard data already handed to Windows. End the process here instead
+    // of returning, which skips the system DLLs' process-exit cleanup. After a long session
+    // (audio, UI Automation, WinHTTP all loaded) that cleanup could keep an icon-less
+    // snapit.exe alive for minutes, holding the single-instance mutex and blocking installers
+    // and the next launch. Worker threads were never waited for, so nothing else changes.
+    unsafe {
+        let _ = ReleaseMutex(mutex);
+        let _ = TerminateProcess(GetCurrentProcess(), 0);
+    }
     Ok(())
 }
 
@@ -359,6 +370,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
     match msg {
         WM_HOTKEY => {
             if let Some(action) = action_for_hotkey(wparam.0 as u16) {
+                log(&format!("hotkey: {action:?}"));
                 app::post(Command::Run(action));
             }
             LRESULT(0)

@@ -50,6 +50,8 @@ RestartApplications=no
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+; Same shortcut the app's "Start with Windows" toggle makes, so the toggle shows it as on.
+Name: "startup"; Description: "Start Snap It when I sign in"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
 Source: "{#DistDir}\snapit.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -57,6 +59,7 @@ Source: "{#DistDir}\snapit.exe"; DestDir: "{app}"; Flags: ignoreversion
 [Icons]
 Name: "{autoprograms}\Snap It"; Filename: "{app}\snapit.exe"; Comment: "Screenshots, annotation and screen recording"
 Name: "{autodesktop}\Snap It"; Filename: "{app}\snapit.exe"; Tasks: desktopicon
+Name: "{userstartup}\Snap It"; Filename: "{app}\snapit.exe"; Parameters: "--background"; WorkingDir: "{app}"; Comment: "Snap It screenshot tool"; Tasks: startup
 
 [Run]
 Filename: "{app}\snapit.exe"; Description: "{cm:LaunchProgram,Snap It}"; Flags: nowait postinstall skipifsilent
@@ -65,6 +68,9 @@ Filename: "{app}\snapit.exe"; Description: "{cm:LaunchProgram,Snap It}"; Flags: 
 ; The app's own opt-in Explorer verbs; never created here, only removed on uninstall.
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\image\shell\SnapIt.Edit"; Flags: dontcreatekey uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\image\shell\SnapIt.Pin"; Flags: dontcreatekey uninsdeletekey
+; If Snap It was switched off in Task Manager / Settings > Startup apps before, Windows keeps a
+; "disabled" flag for the shortcut; clear it so ticking "Start Snap It when I sign in" takes effect.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder"; ValueType: none; ValueName: "Snap It.lnk"; Flags: deletevalue dontcreatekey; Tasks: startup
 
 [UninstallDelete]
 ; The app's own opt-in "Start with Windows" shortcut.

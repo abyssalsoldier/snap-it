@@ -16,8 +16,8 @@ use windows::core::{w, Interface, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Registry::{
-    RegCreateKeyExW, RegDeleteTreeW, RegGetValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-    KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_DWORD,
+    RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+    KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD,
 };
 use windows::Win32::UI::Shell::{IShellLinkW, SHGetKnownFolderPath, ShellLink, FOLDERID_Startup, KF_FLAG_DEFAULT};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
@@ -41,8 +41,40 @@ fn startup_link() -> Option<PathBuf> {
     }
 }
 
+/// Where Windows records Settings > Apps > Startup / Task Manager on-off switches for
+/// Startup-folder shortcuts: a REG_BINARY value named after the shortcut file, whose first
+/// byte is even (02) when enabled and odd (03) when the user switched it off. The shortcut
+/// stays in place either way.
+const STARTUP_APPROVED_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder";
+const STARTUP_LINK_NAME: &str = "Snap It.lnk";
+
+fn startup_disabled_by_windows() -> bool {
+    let mut buf = [0u8; 16];
+    let mut size = buf.len() as u32;
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(STARTUP_APPROVED_KEY),
+            &HSTRING::from(STARTUP_LINK_NAME),
+            RRF_RT_REG_BINARY,
+            None,
+            Some(buf.as_mut_ptr() as *mut _),
+            Some(&mut size),
+        )
+    };
+    r.is_ok() && size > 0 && buf[0] & 1 == 1
+}
+
+/// Forgets Windows' on/off record for the shortcut, so a shortcut made here is enabled.
+fn clear_startup_approved() {
+    unsafe {
+        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(STARTUP_APPROVED_KEY), &HSTRING::from(STARTUP_LINK_NAME));
+    }
+}
+
 pub fn set_start_with_windows(on: bool) -> Result<(), String> {
     let link = startup_link().ok_or("Startup folder not found")?;
+    clear_startup_approved();
     if !on {
         if link.exists() {
             std::fs::remove_file(&link).map_err(|e| e.to_string())?;
@@ -64,8 +96,11 @@ pub fn set_start_with_windows(on: bool) -> Result<(), String> {
     }
 }
 
+/// Whether Snap It will actually start at sign-in: the shortcut exists (made here or by the
+/// installer) and has not been switched off in Task Manager / Settings > Apps > Startup.
+/// This, not the saved setting, is what the toggles show.
 pub fn start_with_windows_enabled() -> bool {
-    startup_link().is_some_and(|l| l.exists())
+    startup_link().is_some_and(|l| l.exists()) && !startup_disabled_by_windows()
 }
 
 /// One-time migration: a Startup shortcut made before 0.3.2 has no `--background`, so
@@ -449,7 +484,9 @@ pub fn on_update_result(r: UpdateResult) {
 /// Re-applies the integration settings (called after the settings window saves).
 pub fn apply(prev: &crate::settings::Integration, next: &crate::settings::Integration) -> Vec<String> {
     let mut errors = Vec::new();
-    if prev.start_with_windows != next.start_with_windows || next.start_with_windows != start_with_windows_enabled() {
+    // The toggles open showing the real state, so a difference here is a user change. The saved
+    // setting is not compared: the installer or Task Manager may have changed things since.
+    if next.start_with_windows != start_with_windows_enabled() {
         if let Err(e) = set_start_with_windows(next.start_with_windows) {
             errors.push(format!("Start with Windows: {e}"));
         }

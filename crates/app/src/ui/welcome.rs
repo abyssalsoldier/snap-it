@@ -235,7 +235,8 @@ pub fn open() {
     let ww = WelcomeWin {
         scrolling_capture: s.scrolling_capture,
         update_check: s.integration.update_check,
-        start_with_windows: s.integration.start_with_windows,
+        // The real state, so ticking it in the installer shows here as on.
+        start_with_windows: crate::integration::start_with_windows_enabled(),
         context_menu: s.integration.context_menu,
         quick_annotate: s.region.quick_annotate,
         t_copy: s.tasks.copy,
