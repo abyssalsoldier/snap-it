@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [0.10.0] - 2026-11-30
 ### Added
 - **"Start Snap It when I sign in" in the installers.** The setup .exe and the .msi both offer it
   next to "Create a desktop shortcut" (off by default). It makes the same Startup shortcut as the
@@ -331,7 +333,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Opt-in integrations:** start with Windows, Explorer context menu, notify-only update check.
 - Release script (build, sign, SHA-256, Defender scan) and the EDR audit report.
 
-[Unreleased]: https://github.com/abyssalsoldier/snap-it/compare/v0.9.1...dev
+[Unreleased]: https://github.com/abyssalsoldier/snap-it/compare/v0.10.0...dev
+[0.10.0]: https://github.com/abyssalsoldier/snap-it/compare/v0.9.1...v0.10.0
 [0.9.1]: https://github.com/abyssalsoldier/snap-it/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/abyssalsoldier/snap-it/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/abyssalsoldier/snap-it/compare/v0.7.0...v0.8.0
