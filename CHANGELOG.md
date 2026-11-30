@@ -5,6 +5,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Fixed
+- **Updating while Snap It runs as administrator** (the "Run this program as administrator"
+  compatibility setting). Setup couldn't close or even detect that copy, and failed with "DeleteFile
+  failed; code 5". The setup .exe now detects it and asks you to exit Snap It from its tray icon
+  (Retry / Cancel). The .msi asks the same (Abort / Retry / Ignore) when run with a UI.
+- **"Launch Snap It" at the end of setup** failed with "CreateProcess failed; code 740" when
+  snapit.exe is set to run as administrator. Both installers now start it through the shell, so
+  Windows shows its UAC prompt instead.
 
 ## [0.11.0] - 2026-11-30
 ### Added

@@ -62,7 +62,9 @@ Name: "{autodesktop}\Snap It"; Filename: "{app}\snapit.exe"; Tasks: desktopicon
 Name: "{userstartup}\Snap It"; Filename: "{app}\snapit.exe"; Parameters: "--background"; WorkingDir: "{app}"; Comment: "Snap It screenshot tool"; Tasks: startup
 
 [Run]
-Filename: "{app}\snapit.exe"; Description: "{cm:LaunchProgram,Snap It}"; Flags: nowait postinstall skipifsilent
+; shellexec: started through the shell, so if the user set snapit.exe to "Run as administrator"
+; (compatibility setting) Windows shows its UAC prompt instead of CreateProcess failing (740).
+Filename: "{app}\snapit.exe"; Description: "{cm:LaunchProgram,Snap It}"; Flags: nowait postinstall skipifsilent shellexec
 
 [Registry]
 ; The app's own opt-in Explorer verbs; never created here, only removed on uninstall.
@@ -80,33 +82,88 @@ Type: files; Name: "{userstartup}\Snap It.lnk"
 const
   SnapItMutex = 'Local\SnapIt.SingleInstance';
 
-{ Asks a running Snap It to exit (it forwards --quit to the running copy) and waits up to 5 s. }
-procedure CloseSnapIt();
+{ True while any copy runs from the installed exe: a running image can't be opened for exclusive
+  write. Unlike the mutex check this also sees a copy running as administrator, whose mutex a
+  setup without admin rights can't open (so CheckForMutexes reports it as absent). }
+function ExeInUse(): Boolean;
+var
+  Exe: String;
+  S: TFileStream;
+begin
+  Result := False;
+  Exe := ExpandConstant('{app}\snapit.exe');
+  if not FileExists(Exe) then
+    Exit;
+  try
+    S := TFileStream.Create(Exe, fmOpenReadWrite or fmShareExclusive);
+    S.Free;
+  except
+    Result := True;
+  end;
+end;
+
+function SnapItRunning(): Boolean;
+begin
+  Result := CheckForMutexes(SnapItMutex) or ExeInUse();
+end;
+
+{ Asks a running Snap It to exit (it forwards --quit to the running copy) and waits up to 5 s.
+  True once it is gone. A copy running as administrator can't be reached from here: the --quit
+  launch itself needs elevation then, and fails. }
+function CloseSnapIt(): Boolean;
 var
   Exe: String;
   Code, I: Integer;
 begin
-  if not CheckForMutexes(SnapItMutex) then
+  Result := True;
+  if not SnapItRunning() then
     Exit;
   Exe := ExpandConstant('{app}\snapit.exe');
   if FileExists(Exe) then
     Exec(Exe, '--quit', '', SW_HIDE, ewWaitUntilTerminated, Code);
   for I := 1 to 50 do
   begin
-    if not CheckForMutexes(SnapItMutex) then
+    if not SnapItRunning() then
       Exit;
     Sleep(100);
+  end;
+  Result := False;
+end;
+
+function IsSilent(): Boolean;
+begin
+  if IsUninstaller() then
+    Result := UninstallSilent()
+  else
+    Result := WizardSilent();
+end;
+
+{ Closes Snap It, or asks the user to (Retry / Cancel) instead of failing later with
+  "DeleteFile failed; code 5". Silent runs don't ask: they give up. }
+function EnsureSnapItClosed(): Boolean;
+begin
+  Result := CloseSnapIt();
+  while not Result do
+  begin
+    if IsSilent() then
+      Exit;
+    if MsgBox('Snap It is still running, possibly as administrator, so setup can''t close it.' + #13#10#13#10 +
+        'Right-click the Snap It icon in the notification area and choose Exit, then click Retry.',
+        mbError, MB_RETRYCANCEL) <> IDRETRY then
+      Exit;
+    Result := CloseSnapIt();
   end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-  CloseSnapIt();
-  Result := '';
+  if EnsureSnapItClosed() then
+    Result := ''
+  else
+    Result := 'Snap It is still running. Exit it from its icon in the notification area, then run setup again.';
 end;
 
 function InitializeUninstall(): Boolean;
 begin
-  CloseSnapIt();
-  Result := True;
+  Result := EnsureSnapItClosed();
 end;
