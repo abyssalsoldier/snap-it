@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [0.11.1] - 2026-11-30
 ### Fixed
 - **Updating while Snap It runs as administrator** (the "Run this program as administrator"
   compatibility setting). Setup couldn't close or even detect that copy, and failed with "DeleteFile
@@ -359,7 +361,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Opt-in integrations:** start with Windows, Explorer context menu, notify-only update check.
 - Release script (build, sign, SHA-256, Defender scan) and the EDR audit report.
 
-[Unreleased]: https://github.com/abyssalsoldier/snap-it/compare/v0.11.0...dev
+[Unreleased]: https://github.com/abyssalsoldier/snap-it/compare/v0.11.1...dev
+[0.11.1]: https://github.com/abyssalsoldier/snap-it/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/abyssalsoldier/snap-it/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/abyssalsoldier/snap-it/compare/v0.9.1...v0.10.0
 [0.9.1]: https://github.com/abyssalsoldier/snap-it/compare/v0.9.0...v0.9.1
