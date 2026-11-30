@@ -462,6 +462,9 @@ pub fn run(dir: &Path) -> i32 {
     // (Finishing records the setup version; nothing else may change.)
     let mut before = (*app::settings()).clone();
     before.setup_version = crate::ui::welcome::SETUP_VERSION;
+    // The startup toggle shows (and saves) whether the Startup shortcut really exists on this
+    // machine, not the isolated test settings' value.
+    before.integration.start_with_windows = crate::integration::start_with_windows_enabled();
     crate::ui::welcome::open();
     if let Some(ww) = find("SnapItWelcome") {
         send(ww, WM_SHOWWINDOW, 1, 0);
@@ -495,7 +498,8 @@ pub fn run(dir: &Path) -> i32 {
     }
 
     // --- Settings: build every control, then Save without changes ---
-    let before = (*app::settings()).clone();
+    let mut before = (*app::settings()).clone();
+    before.integration.start_with_windows = crate::integration::start_with_windows_enabled();
     crate::ui::settings_window::open();
     if let Some(sw) = find("SnapItSettings") {
         send(sw, WM_SHOWWINDOW, 1, 0);

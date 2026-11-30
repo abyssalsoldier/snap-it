@@ -185,11 +185,23 @@ pub struct Integration {
     pub update_repo: String,
     /// A release the user chose "Don't remind me about this version" for.
     pub skipped_version: String,
+    /// A single click on the tray icon starts a region capture (a double-click always does).
+    /// Clicking the tray moves focus off the current window, so this also works while an
+    /// admin window has focus, where Windows withholds the hotkeys.
+    pub tray_single_click: bool,
 }
 
 impl Default for Integration {
     fn default() -> Self {
-        Self { start_with_windows: false, context_menu: false, update_check: false, update_repo: DEFAULT_UPDATE_REPO.into(), skipped_version: String::new() }
+        Self {
+            start_with_windows: false,
+            context_menu: false,
+            update_check: false,
+            update_repo: DEFAULT_UPDATE_REPO.into(),
+            skipped_version: String::new(),
+            // On for everyone, including upgrades (a single click used to do nothing).
+            tray_single_click: true,
+        }
     }
 }
 

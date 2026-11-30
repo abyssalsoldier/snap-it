@@ -177,6 +177,7 @@ const TOG_REC_CURSOR: u16 = 40;
 const TOG_STARTUP: u16 = 50;
 const TOG_CTXMENU: u16 = 51;
 const TOG_UPDATE: u16 = 52;
+const TOG_TRAY_CLICK: u16 = 53;
 
 struct SettingsWin {
     /// Original settings snapshot (kept for preserving hand-edited workflows and custom_region).
@@ -233,6 +234,7 @@ struct SettingsWin {
     rec_cursor: bool,
 
     start_with_windows: bool,
+    tray_single_click: bool,
     context_menu: bool,
     update_check: bool,
     repo: TextInput,
@@ -303,6 +305,7 @@ pub fn open() {
         rec_cursor: s.recording.cursor,
         // The real state: the installer or Task Manager may have changed it.
         start_with_windows: crate::integration::start_with_windows_enabled(),
+        tray_single_click: s.integration.tray_single_click,
         context_menu: s.integration.context_menu,
         update_check: s.integration.update_check,
         repo: TextInput::new(s.integration.update_repo.clone(), "owner/repo", false, false),
@@ -475,6 +478,7 @@ impl SettingsWin {
         s.recording.cursor = self.rec_cursor;
 
         s.integration.start_with_windows = self.start_with_windows;
+        s.integration.tray_single_click = self.tray_single_click;
         s.integration.context_menu = self.context_menu;
         s.integration.update_check = self.update_check;
         s.integration.update_repo = self.repo.value.trim().to_string();
@@ -695,6 +699,7 @@ impl SettingsWin {
             TOG_T_SOUND => &mut self.t_sound,
             TOG_REC_CURSOR => &mut self.rec_cursor,
             TOG_STARTUP => &mut self.start_with_windows,
+            TOG_TRAY_CLICK => &mut self.tray_single_click,
             TOG_CTXMENU => &mut self.context_menu,
             TOG_UPDATE => &mut self.update_check,
             _ => return None,
@@ -1113,7 +1118,7 @@ impl SettingsWin {
         let ix = x0 + pad;
         let iw = cw - pad * 2.0;
 
-        let c1_h = 176.0 * s;
+        let c1_h = 236.0 * s;
         widgets::draw_card(pm, &t, Rect::new(x0 as i32, *y as i32, cw as i32, c1_h as i32), 10.0, s);
         let mut cy = *y + 16.0 * s;
         self.draw_toggle_row(
@@ -1126,6 +1131,17 @@ impl SettingsWin {
             "Start Snap It when I sign in",
             Some("Adds a shortcut to your Startup folder so hotkeys work right away."),
             self.start_with_windows,
+        );
+        self.draw_toggle_row(
+            pm,
+            cr,
+            ix,
+            iw,
+            &mut cy,
+            TOG_TRAY_CLICK,
+            "Single-click the tray icon to capture a region",
+            Some("Double-click always works. Also handy when hotkeys don't reach Snap It, such as over windows running as administrator."),
+            self.tray_single_click,
         );
         self.draw_toggle_row(
             pm,

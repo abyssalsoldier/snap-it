@@ -5,6 +5,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Added
+- **Single-click the tray icon to capture a region.** On by default, including when you update
+  (a single click used to do nothing); turn it off in Settings > System. Double-clicking still
+  works, and a double-click still starts only one capture. Clicking the tray
+  also works when hotkeys can't reach Snap It, such as while a window running as administrator
+  has focus.
+
+### Changed
+- Setup's **"Use Print Screen for Snap It"** option is now on by default. It still appears only
+  when Windows gives Print Screen to Snipping Tool, and you can switch it off before Finish.
+
+### Fixed
+- Double-clicking the tray icon, clicking a notification, and commands sent to a running copy
+  (`snapit --capture region`, `--edit`, `--pin`) could do nothing until some other event woke
+  Snap It up. They now run straight away.
+- The self-test's settings round-trip checks now expect the real "Start with Windows" state.
 
 ## [0.10.0] - 2026-11-30
 ### Added

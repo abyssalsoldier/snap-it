@@ -115,7 +115,15 @@ pub fn update_settings(f: impl FnOnce(&mut Settings)) {
 }
 
 pub fn post(cmd: Command) {
-    QUEUE.with(|q| q.borrow_mut().push_back(cmd));
+    let was_empty = QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        let empty = q.is_empty();
+        q.push_back(cmd);
+        empty
+    });
+    if was_empty {
+        crate::wake_main_loop();
+    }
 }
 
 pub fn next_command() -> Option<Command> {

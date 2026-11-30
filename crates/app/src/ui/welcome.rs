@@ -126,7 +126,7 @@ struct WelcomeWin {
 
     /// Windows currently gives Print Screen to its own screen capture, so offer to switch it.
     prtsc_offer: bool,
-    /// The user opted in to turning that Windows setting off (applied on Finish).
+    /// Turn that Windows setting off on Finish (on by default; the user can switch it off).
     prtsc_take: bool,
 
     /// Keyboard focus, Tab order and the UI Automation tree.
@@ -246,7 +246,9 @@ pub fn open() {
         t_sound: s.tasks.sound,
         try_now: false,
         prtsc_offer: print_screen_offer(),
-        prtsc_take: false,
+        // On by default: Snap It's Region hotkey is Print Screen, which is useless while Windows
+        // hands the key to Snipping Tool. Only applied when offered (Windows has it on).
+        prtsc_take: true,
         ax: Access::default(),
         orig: s,
         theme: theme::current(),
@@ -525,7 +527,8 @@ impl WelcomeWin {
         let check_updates = next.integration.update_check && !prev.integration.update_check;
         app::with(|st| st.settings = std::rc::Rc::new(next));
         if self.prtsc_offer && self.prtsc_take && !super::headless() {
-            // Opt-in only: turn off Windows' Print Screen → screen capture for this user.
+            // Shown as a visible toggle (on by default) the user can switch off before Finish:
+            // turn off Windows' Print Screen → screen capture for this user (HKCU only).
             // Verified on Windows 11 23H2 (22631): Windows releases the key immediately, no
             // sign-out. The re-probe below is a fallback for builds that might not.
             match crate::integration::set_print_screen_opens_snipping(false) {

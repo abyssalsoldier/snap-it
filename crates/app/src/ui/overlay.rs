@@ -179,10 +179,26 @@ struct Overlay {
     opt_hover: Option<(i32, i32)>,
     /// Highlighter colour (separate from the pen colour).
     marker: Rgba,
+    /// Opened by a tray click: mouse clicks are ignored until this tick (`GetTickCount64`), so
+    /// the second click of a habitual double-click can't capture whatever is under it.
+    click_guard_until: u64,
+    /// A button-down was ignored by the guard, so its button-up is ignored too.
+    swallow_up: bool,
 }
 
 thread_local! {
     static TEST_SHOT: std::cell::RefCell<Option<Pixmap>> = const { std::cell::RefCell::new(None) };
+    static NEXT_CLICK_GUARD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The next overlay ignores mouse clicks until `until` (a `GetTickCount64` value). Used when a
+/// single tray click opens it at once instead of waiting out the double-click time.
+pub fn guard_next_open(until: u64) {
+    NEXT_CLICK_GUARD.with(|g| g.set(until));
+}
+
+fn now_ms() -> u64 {
+    unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
 }
 
 /// Self-test: the next overlay uses this image instead of capturing the screen.
@@ -193,8 +209,11 @@ pub fn set_test_shot(p: Pixmap) {
 
 pub fn open(mode: Mode) {
     if app::with(|s| s.overlay_open) {
+        crate::log("overlay: already open, ignored");
         return;
     }
+    crate::log("overlay: opening");
+    let t0 = now_ms();
     let s = app::settings();
     let test_shot = TEST_SHOT.with(|t| t.borrow_mut().take());
     let vs = test_shot.as_ref().map(|p| Rect::new(0, 0, p.width() as i32, p.height() as i32)).unwrap_or_else(cap::virtual_screen);
@@ -281,6 +300,8 @@ pub fn open(mode: Mode) {
         opt_hover: None,
         marker: s.annotate.highlight,
         settings: s,
+        click_guard_until: NEXT_CLICK_GUARD.with(|g| g.replace(0)),
+        swallow_up: false,
     };
     let created = super::create("SnapItOverlay", WS_EX_TOPMOST | WS_EX_TOOLWINDOW, WS_POPUP, "Snap It", vs, None, Box::new(ov));
     match created {
@@ -292,6 +313,7 @@ pub fn open(mode: Mode) {
                     let _ = SetFocus(Some(hwnd));
                 }
             }
+            crate::log(&format!("overlay: shown in {} ms", now_ms() - t0));
         }
         Err(e) => crate::log(&format!("overlay: {e}")),
     }
@@ -2038,6 +2060,12 @@ impl Handler for Overlay {
                 self.redraw(w);
                 Some(LRESULT(0))
             }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if self.click_guard_until != 0 && now_ms() < self.click_guard_until => {
+                // The rest of the tray double-click that opened this overlay.
+                self.swallow_up = true;
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONUP if std::mem::take(&mut self.swallow_up) => Some(LRESULT(0)),
             WM_LBUTTONDOWN => {
                 let (x, y) = super::lparam_xy(lp);
                 self.mouse_down(w, x, y);

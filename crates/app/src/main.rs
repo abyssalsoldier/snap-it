@@ -25,7 +25,7 @@ mod tools;
 mod tray;
 mod ui;
 
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::OnceLock;
 
 use windows::core::{w, Result, HSTRING};
@@ -35,11 +35,13 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, ReleaseMutex, TerminateProcess};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
-    KillTimer, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW,
+    KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW,
     TranslateMessage, CW_USEDEFAULT, HICON, MSG, WINDOW_EX_STYLE, WM_COMMAND, WM_CONTEXTMENU,
-    WM_COPYDATA, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_INPUT, WM_LBUTTONDBLCLK, WM_QUERYENDSESSION,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
+    WM_COPYDATA, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_INPUT, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+    WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
 };
+use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 
 use actions::Action;
 use app::Command;
@@ -49,6 +51,8 @@ const COPYDATA_ARGS: usize = 0x534E_4150; // "SNAP"
 const HOTKEY_BASE: u16 = 0x100;
 
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+/// Set by a tray double-click so its trailing button-up is not taken as a new single click.
+static TRAY_SKIP_UP: AtomicBool = AtomicBool::new(false);
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 
 pub fn log(msg: &str) {
@@ -56,6 +60,19 @@ pub fn log(msg: &str) {
     eprintln!("[snapit] {msg}");
     #[cfg(not(debug_assertions))]
     let _ = msg;
+}
+
+/// Makes the main loop run [`drain`] soon. The loop drains after each `DispatchMessageW`, but
+/// *sent* messages (tray icon callbacks, balloon clicks, `WM_COPYDATA` from a second launch)
+/// are delivered inside `GetMessageW` and never dispatched, so a command posted while handling
+/// one would wait for some unrelated message. An empty posted message wakes the loop instead.
+pub fn wake_main_loop() {
+    let h = MAIN_HWND.load(Ordering::Relaxed);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as *mut _)), WM_NULL, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 pub fn request_exit() {
@@ -388,7 +405,22 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                         log(&format!("tray menu failed: {e}"));
                     }
                 }
-                WM_LBUTTONDBLCLK => app::post(Command::Run(Action::CaptureRegion)),
+                // Single click (setting, on by default): capture at once. If this was the first
+                // half of a double-click, the overlay ignores clicks for the double-click time
+                // so the second click can't capture anything, and the tray's double-click
+                // message finds the overlay already open and does nothing.
+                WM_LBUTTONUP => {
+                    if !TRAY_SKIP_UP.swap(false, Ordering::Relaxed) && app::settings().integration.tray_single_click {
+                        let until = unsafe { GetTickCount64() + GetDoubleClickTime() as u64 };
+                        ui::overlay::guard_next_open(until);
+                        app::post(Command::Run(Action::CaptureRegion));
+                    }
+                }
+                WM_LBUTTONDBLCLK => {
+                    // Its own button-up follows; that must not count as another single click.
+                    TRAY_SKIP_UP.store(true, Ordering::Relaxed);
+                    app::post(Command::Run(Action::CaptureRegion));
+                }
                 tray::NIN_BALLOONUSERCLICK => match app::with(|s| s.pending_click.take()) {
                     Some(app::Click::Url(url)) => shell::open_url(&url),
                     Some(app::Click::ShowFile(p)) => shell::show_in_folder(&p),
