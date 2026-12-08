@@ -81,6 +81,7 @@ impl Action {
         matches!(
             self,
             Action::CaptureRegion
+                | Action::CaptureCustomRegion
                 | Action::CaptureWindow
                 | Action::CaptureScrolling
                 | Action::RecordMp4

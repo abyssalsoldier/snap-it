@@ -5,6 +5,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Changed
+- **Custom region** is now a drag-only region capture. Its hotkey opens the overlay without window
+  or control snapping, so a click does nothing and you drag out the area. It no longer saves a
+  fixed rectangle, and the "Custom region: … / Clear" row is gone from Settings > Capture.
 
 ## [0.11.1] - 2026-11-30
 ### Fixed

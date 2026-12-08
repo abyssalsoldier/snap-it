@@ -150,7 +150,6 @@ const BTN_SAVE: u16 = 1;
 const BTN_CANCEL: u16 = 2;
 const BTN_BROWSE: u16 = 3;
 const BTN_WELCOME: u16 = 4;
-const BTN_CLEAR_CUSTOM: u16 = 5;
 const BTN_CHECK_NOW: u16 = 6;
 const BTN_OPEN_CONFIG: u16 = 7;
 const BTN_REPORT_BUG: u16 = 8;
@@ -180,7 +179,7 @@ const TOG_UPDATE: u16 = 52;
 const TOG_TRAY_CLICK: u16 = 53;
 
 struct SettingsWin {
-    /// Original settings snapshot (kept for preserving hand-edited workflows and custom_region).
+    /// Original settings snapshot (kept for preserving hand-edited workflows).
     orig: Settings,
     theme: UiTheme,
     scale: f32,
@@ -216,7 +215,6 @@ struct SettingsWin {
     dim: TextInput,
     scrolling_capture: bool,
     developer_mode: bool,
-    custom_region: Option<Rect>,
 
     t_copy: bool,
     t_save: bool,
@@ -290,7 +288,6 @@ pub fn open() {
         dim: TextInput::new(s.region.dim_opacity.to_string(), "110", true, false),
         scrolling_capture: s.scrolling_capture,
         developer_mode: s.developer_mode,
-        custom_region: s.custom_region,
         t_copy: s.tasks.copy,
         t_save: s.tasks.save,
         t_editor: s.tasks.open_editor,
@@ -427,7 +424,6 @@ impl SettingsWin {
         s.region.dim_opacity = Self::parse_num(&self.dim, 110, 0, 230) as u8;
         s.scrolling_capture = self.scrolling_capture;
         s.developer_mode = self.developer_mode;
-        s.custom_region = self.custom_region;
 
         s.tasks.copy = self.t_copy;
         s.tasks.save = self.t_save;
@@ -676,7 +672,7 @@ impl SettingsWin {
                 let v = if self.hotkeys[i].trim().is_empty() { "Not set".to_string() } else { self.hotkeys[i].clone() };
                 Node::new(k, r, Role::Hotkey, name).value(v)
             }
-            Hit::Btn(id) => Node::new(k, r, Role::Button, name).enabled(!(id == BTN_CLEAR_CUSTOM && self.custom_region.is_none())),
+            Hit::Btn(_) => Node::new(k, r, Role::Button, name),
         }
     }
 
@@ -919,8 +915,8 @@ impl SettingsWin {
         text::draw(pm, "Delay before capture (ms)", ix, cy, 13.0 * s, false, t.text, None);
         let dr = Rect::new((ix + iw - 90.0 * s) as i32, (cy - 5.0 * s) as i32, (90.0 * s) as i32, (30.0 * s) as i32);
         self.delay.draw(pm, &t, dr, self.focused == Some(Field::Delay), self.hover == Some(Hit::Text(Field::Delay)), s);
-        self.add(cr, dr, Hit::Text(Field::Delay), "Delay before capture, in milliseconds", "Applies to fullscreen, monitor, window, last and custom region.");
-        text::draw(pm, "Applies to fullscreen, monitor, window, last and custom region.", ix, cy + 22.0 * s, 11.0 * s, false, t.subtext, None);
+        self.add(cr, dr, Hit::Text(Field::Delay), "Delay before capture, in milliseconds", "Applies to fullscreen, monitor, active window and last region.");
+        text::draw(pm, "Applies to fullscreen, monitor, active window and last region.", ix, cy + 22.0 * s, 11.0 * s, false, t.subtext, None);
         *y += c1_h + 14.0 * s;
 
         // Card 2: Region selection
@@ -942,8 +938,8 @@ impl SettingsWin {
         self.add(cr, dim_r, Hit::Text(Field::Dim), "Backdrop dim opacity (0 to 230)", "");
         *y += c2_h + 14.0 * s;
 
-        // Card 3: Scrolling & Custom region
-        let c3_h = 122.0 * s;
+        // Card 3: Scrolling
+        let c3_h = 86.0 * s;
         widgets::draw_card(pm, &t, Rect::new(x0 as i32, *y as i32, cw as i32, c3_h as i32), 10.0, s);
         let mut cy = *y + 16.0 * s;
         self.draw_toggle_row(
@@ -957,16 +953,6 @@ impl SettingsWin {
             Some("Sends mouse-wheel input to the selected window to stitch long pages."),
             self.scrolling_capture,
         );
-        widgets::draw_divider(pm, &t, ix, ix + iw, cy);
-        cy += 12.0 * s;
-        let custom = match self.custom_region {
-            Some(r) => format!("Custom region: {} × {} at ({}, {})", r.w, r.h, r.x, r.y),
-            None => "Custom region: not set".into(),
-        };
-        text::draw(pm, &custom, ix, cy + 4.0 * s, 12.5 * s, false, t.subtext, None);
-        let clr_r = Rect::new((ix + iw - 78.0 * s) as i32, (cy - 2.0 * s) as i32, (78.0 * s) as i32, (28.0 * s) as i32);
-        widgets::draw_button(pm, &t, clr_r, "Clear", None, BtnStyle::Secondary, self.hover == Some(Hit::Btn(BTN_CLEAR_CUSTOM)), self.custom_region.is_none(), s);
-        self.add(cr, clr_r, Hit::Btn(BTN_CLEAR_CUSTOM), "Clear custom region", &custom);
         *y += c3_h + 14.0 * s;
 
         // Card 4: Developer mode
@@ -1222,12 +1208,6 @@ impl SettingsWin {
                 BTN_SAVE => self.save(w),
                 BTN_CANCEL => w.close(),
                 BTN_BROWSE => self.browse(w.hwnd),
-                BTN_CLEAR_CUSTOM => {
-                    if self.custom_region.is_some() {
-                        self.custom_region = None;
-                        super::dialogs::info(Some(w.hwnd), "Snap It", "The custom region will be cleared when you save.");
-                    }
-                }
                 BTN_CHECK_NOW => {
                     let repo = self.repo.value.trim().to_string();
                     app::update_settings(|s| s.integration.update_repo = repo);

@@ -75,7 +75,7 @@ fn grab(r: Rect, kind: Action, title: String) {
 fn is_delayable(a: Action) -> bool {
     matches!(
         a,
-        Action::CaptureActiveWindow | Action::CaptureMonitor | Action::CaptureFullscreen | Action::CaptureLastRegion | Action::CaptureCustomRegion
+        Action::CaptureActiveWindow | Action::CaptureMonitor | Action::CaptureFullscreen | Action::CaptureLastRegion
     )
 }
 
@@ -109,10 +109,7 @@ pub fn run_action(a: Action, allow_delay: bool) {
             Some(r) => grab(r, a, "Region".into()),
             None => overlay::open(Mode::Region),
         },
-        Action::CaptureCustomRegion => match s.custom_region {
-            Some(r) => grab(r, a, "Region".into()),
-            None => overlay::open(Mode::SetCustomRegion),
-        },
+        Action::CaptureCustomRegion => overlay::open(Mode::DragRegion),
         Action::CaptureRegion => overlay::open(Mode::Region),
         Action::CaptureWindow => overlay::open(Mode::Window),
         Action::CaptureScrolling => {

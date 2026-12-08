@@ -24,7 +24,7 @@ in `%APPDATA%\SnapIt` and your screenshots are kept.
 - Region selection with window and control snapping, a 17×17 pixel magnifier, size readout,
   arrow-key nudging and resize handles
 - Window picker, active window, monitor under the cursor, all screens
-- Last region and a saved custom region
+- Last region, and a drag-only custom region (no window or control snapping)
 - Optional capture delay and mouse pointer
 - Scrolling capture (opt-in, off by default). It stitches as the page scrolls and handles
   sticky headers and footers.

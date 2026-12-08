@@ -42,7 +42,8 @@ use crate::settings::{Settings, ToolOptions};
 pub enum Mode {
     Region,
     Window,
-    SetCustomRegion,
+    /// Region capture by click-and-drag only: no window or control snapping.
+    DragRegion,
     Scrolling,
     Record(crate::record_ui::Kind),
     Ocr,
@@ -58,7 +59,7 @@ impl Mode {
         match self {
             Mode::Region => "Click to capture the highlighted area · Scroll to expand or shrink selection · Drag for a custom size · Ctrl for the whole window · Esc to cancel",
             Mode::Window => "Click a window to capture it · Esc to cancel",
-            Mode::SetCustomRegion => "Drag to set your custom region · Esc to cancel",
+            Mode::DragRegion => "Drag to select an area · Esc to cancel",
             Mode::Scrolling => "Select the scrolling area · Esc cancels · once it scrolls, Esc or a right-click stops it",
             Mode::Record(_) => "Select the area to record · Esc to cancel",
             Mode::Ocr => "Select text to read · Esc to cancel",
@@ -69,7 +70,7 @@ impl Mode {
         }
     }
     fn detects_windows(self) -> bool {
-        !matches!(self, Mode::ColorPicker | Mode::Ruler)
+        !matches!(self, Mode::ColorPicker | Mode::Ruler | Mode::DragRegion)
     }
     fn dims(self) -> bool {
         !matches!(self, Mode::ColorPicker)
@@ -951,7 +952,7 @@ impl Overlay {
         let screen = self.screen_rect(r);
         let image = || crop(&self.shot, r);
         match self.mode {
-            Mode::Region => {
+            Mode::Region | Mode::DragRegion => {
                 if self.settings.region.quick_annotate {
                     self.enter_annotate(w);
                 } else {
@@ -959,11 +960,6 @@ impl Overlay {
                 }
             }
             Mode::Window => self.finish(w, Finish::Tasks),
-            Mode::SetCustomRegion => {
-                app::update_settings(|s| s.custom_region = Some(screen));
-                app::post(Command::Notify { title: "Custom region saved".into(), body: format!("{} × {} at {}, {}", r.w, r.h, screen.x, screen.y) });
-                self.finish(w, Finish::Tasks);
-            }
             Mode::Scrolling => {
                 app::post(Command::StartScrolling(screen));
                 w.close();
