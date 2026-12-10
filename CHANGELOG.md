@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [0.12.0] - 2026-12-10
 ### Added
 - **Move the quick-edit toolbar.** Drag it by the dotted grip at its left end (or any empty spot
   between its buttons) to get it out of the way. It stays where you put it while you move or
@@ -370,7 +372,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Opt-in integrations:** start with Windows, Explorer context menu, notify-only update check.
 - Release script (build, sign, SHA-256, Defender scan) and the EDR audit report.
 
-[Unreleased]: https://github.com/abyssalsoldier/snap-it/compare/v0.11.1...dev
+[Unreleased]: https://github.com/abyssalsoldier/snap-it/compare/v0.12.0...dev
+[0.12.0]: https://github.com/abyssalsoldier/snap-it/compare/v0.11.1...v0.12.0
 [0.11.1]: https://github.com/abyssalsoldier/snap-it/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/abyssalsoldier/snap-it/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/abyssalsoldier/snap-it/compare/v0.9.1...v0.10.0
