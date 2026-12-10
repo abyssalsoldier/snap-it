@@ -108,6 +108,8 @@ enum Drag {
     Ruler,
     /// Dragging across the text being edited to select it.
     SelectText,
+    /// Moving the quick-edit toolbar; `grab` is the cursor's offset from its corner.
+    MoveBar { grab: (f32, f32) },
 }
 
 struct Overlay {
@@ -164,6 +166,9 @@ struct Overlay {
     /// Per-item (signature, bounds) from the last sync, to find what changed.
     item_sigs: Vec<(u64, Rect)>,
     bar: Toolbar<Btn>,
+    /// The user dragged the toolbar somewhere: it stays there instead of following
+    /// the selection, until a double-click on its grip or a new selection.
+    bar_moved: bool,
     popup: Popup,
     sticker: Sticker,
     ruler: Option<(i32, i32, i32, i32)>,
@@ -290,6 +295,7 @@ pub fn open(mode: Mode) {
         comp_dirty: false,
         item_sigs: Vec::new(),
         bar: Toolbar::new(Vec::new(), 1.0),
+        bar_moved: false,
         popup: Popup::None,
         sticker: Sticker::Check,
         ruler: None,
@@ -575,6 +581,9 @@ impl Overlay {
     }
 
     fn place_toolbar(&mut self) {
+        if self.bar_moved {
+            return;
+        }
         let Some(sel) = self.sel else { return };
         let (cx, cy) = sel.center();
         let work = self.work_at(cx, cy);
@@ -596,6 +605,17 @@ impl Overlay {
         };
         self.bar.x = x;
         self.bar.y = y;
+    }
+
+    /// Puts the toolbar's corner at (x, y), kept inside the work area of the monitor
+    /// under the cursor, so it can be dragged onto another monitor but never off screen.
+    fn move_bar(&mut self, x: f32, y: f32, cursor: (i32, i32)) {
+        let work = self.work_at(cursor.0, cursor.1);
+        let (w, h) = self.bar.size();
+        let (l, t) = (work.x as f32, work.y as f32);
+        self.bar.x = x.round().clamp(l, (work.right() as f32 - w.ceil()).max(l));
+        self.bar.y = y.round().clamp(t, (work.bottom() as f32 - h.ceil()).max(t));
+        self.bar_moved = true;
     }
 
     fn popup_origin(&self) -> (f32, f32) {
@@ -766,6 +786,8 @@ impl Overlay {
         self.scale = w.dpi_scale();
         self.bar = Toolbar::new(tool_buttons(), self.scale);
         self.bar.btn = QUICK_BTN;
+        self.bar.grip = true;
+        self.bar_moved = false;
         self.comp_dirty = true;
         self.place_toolbar();
     }
@@ -1085,6 +1107,13 @@ impl Overlay {
             if let Some(b) = self.bar.hit(x, y) {
                 return self.on_button(w, b);
             }
+            if self.bar.drag_area(x, y) {
+                unsafe {
+                    SetCapture(w.hwnd);
+                }
+                self.drag = Drag::MoveBar { grab: (x as f32 - self.bar.x, y as f32 - self.bar.y) };
+                return;
+            }
         }
         unsafe {
             SetCapture(w.hwnd);
@@ -1231,6 +1260,10 @@ impl Overlay {
                     *last = p;
                     self.comp_dirty = true;
                 }
+            }
+            Drag::MoveBar { grab } => {
+                let (gx, gy) = *grab;
+                self.move_bar(x as f32 - gx, y as f32 - gy, (x, y));
             }
             Drag::Ruler => {
                 if let Some(r) = &mut self.ruler {
@@ -1504,6 +1537,9 @@ impl Overlay {
         let (x, y) = self.cursor;
         if self.annotating {
             let over = |r: Option<Rect>| r.is_some_and(|r| r.contains(x, y));
+            if matches!(self.drag, Drag::MoveBar { .. }) || (self.popup_rect().is_none_or(|p| !p.contains(x, y)) && self.bar.drag_area(x, y)) {
+                return IDC_SIZEALL;
+            }
             if self.bar.rect().contains(x, y) || over(self.popup_rect()) || over(self.options_panel()) {
                 return IDC_ARROW;
             }
@@ -2072,7 +2108,12 @@ impl Handler for Overlay {
                 let (x, y) = super::lparam_xy(lp);
                 let inside = self.sel.is_some_and(|s| s.contains(x, y));
                 let pointer = self.annotating && self.tool == Tool::Pointer && inside;
-                if self.annotating && self.click_in_edit(self.doc_point(x, y), true) {
+                if self.annotating && self.popup_rect().is_none() && self.bar.drag_area(x, y) {
+                    // Double-click on the toolbar's grip: back to its place by the selection.
+                    self.bar_moved = false;
+                    self.place_toolbar();
+                    self.redraw(w);
+                } else if self.annotating && self.click_in_edit(self.doc_point(x, y), true) {
                     self.redraw(w); // a word in the text being typed is selected
                 } else if pointer && self.edit_text_at(x, y) {
                     self.redraw(w);

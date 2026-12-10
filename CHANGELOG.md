@@ -5,6 +5,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Added
+- **Move the quick-edit toolbar.** Drag it by the dotted grip at its left end (or any empty spot
+  between its buttons) to get it out of the way. It stays where you put it while you move or
+  resize the selection, and stays on screen. Double-click the grip to put it back by the selection.
+
 ### Changed
 - **Custom region** is now a drag-only region capture. Its hotkey opens the overlay without window
   or control snapping, so a click does nothing and you drag out the area. It no longer saves a

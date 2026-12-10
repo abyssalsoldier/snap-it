@@ -40,6 +40,8 @@ pub struct Toolbar<B> {
     pub vertical: bool,
     /// Button size in unscaled pixels.
     pub btn: f32,
+    /// Leave a dotted grip before the first button, for a toolbar that can be dragged.
+    pub grip: bool,
 }
 
 pub const BTN: f32 = 34.0;
@@ -47,21 +49,24 @@ const PAD: f32 = 5.0;
 const SEP: f32 = 9.0;
 /// Gap between rows.
 const ROW_GAP: f32 = 2.0;
+/// Room for the drag grip (unscaled), when the toolbar has one.
+const GRIP: f32 = 12.0;
 
 impl<B: Copy + PartialEq> Toolbar<B> {
     pub fn new(buttons: Vec<Button<B>>, scale: f32) -> Self {
-        Toolbar { buttons, x: 0.0, y: 0.0, scale, hover: None, vertical: false, btn: BTN }
+        Toolbar { buttons, x: 0.0, y: 0.0, scale, hover: None, vertical: false, btn: BTN, grip: false }
     }
 
     /// Unscaled (row, offset along the row) of each button.
     fn slots(&self) -> Vec<(usize, f32)> {
+        let lead = PAD + if self.grip { GRIP } else { 0.0 };
         let mut row = 0;
-        let mut along = PAD;
+        let mut along = lead;
         let mut out = Vec::with_capacity(self.buttons.len());
         for (j, b) in self.buttons.iter().enumerate() {
             if b.row_before && !self.vertical && j > 0 {
                 row += 1;
-                along = PAD;
+                along = lead;
             } else if b.sep_before && j > 0 {
                 along += SEP;
             }
@@ -119,6 +124,12 @@ impl<B: Copy + PartialEq> Toolbar<B> {
         })
     }
 
+    /// A press here drags the toolbar: anywhere on it but a button (the grip, the
+    /// padding and the gaps). Only for a toolbar with a grip.
+    pub fn drag_area(&self, x: i32, y: i32) -> bool {
+        self.grip && self.rect().contains(x, y) && self.index_at(x, y).is_none()
+    }
+
     pub fn hit(&self, x: i32, y: i32) -> Option<B> {
         self.index_at(x, y).map(|i| self.buttons[i].id)
     }
@@ -143,6 +154,9 @@ impl<B: Copy + PartialEq> Toolbar<B> {
             }
             pm.fill_path(&bg, &t.panel.paint(), FillRule::Winding, Transform::identity(), None);
             pm.stroke_path(&bg, &t.border.paint(), &Stroke { width: 1.0, ..Default::default() }, Transform::identity(), None);
+        }
+        if self.grip {
+            self.draw_grip(pm, t, w, h);
         }
         for (i, btn) in self.buttons.iter().enumerate() {
             let (bx, by, sz) = self.button_rect(i);
@@ -199,6 +213,24 @@ impl<B: Copy + PartialEq> Toolbar<B> {
                 // Below the whole bar, so a tip never covers a lower row.
                 draw_tip(pm, t, tip, bx + sz / 2.0, self.y + h + 6.0 * s, s);
             }
+        }
+    }
+
+    /// Two columns of three dots, centred in the grip strip.
+    fn draw_grip(&self, pm: &mut PixmapMut, t: &Theme, w: f32, h: f32) {
+        let s = self.scale;
+        let (gap, r) = (4.0 * s, 1.3 * s);
+        let mid = (PAD + GRIP / 2.0) * s;
+        let (cx, cy) = if self.vertical { (self.x + w / 2.0, self.y + mid) } else { (self.x + mid, self.y + h / 2.0) };
+        let mut pb = PathBuilder::new();
+        for a in [-0.5f32, 0.5] {
+            for b in [-1.0f32, 0.0, 1.0] {
+                let (dx, dy) = if self.vertical { (b * gap, a * gap) } else { (a * gap, b * gap) };
+                pb.push_circle(cx + dx, cy + dy, r);
+            }
+        }
+        if let Some(p) = pb.finish() {
+            pm.fill_path(&p, &t.text.with_alpha(110).paint(), FillRule::Winding, Transform::identity(), None);
         }
     }
 }
