@@ -8,6 +8,8 @@ license.workspace = true
 [dependencies]
 snapit-gfx = { path = "../gfx" }
 gif = "0.13"
+
+[target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [
     "Foundation",
     "Graphics",

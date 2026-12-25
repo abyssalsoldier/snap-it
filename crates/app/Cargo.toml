@@ -20,6 +20,8 @@ serde_json = "1"
 toml = "0.8"
 qrcode = { version = "0.14", default-features = false }
 rqrr = "0.8"
+
+[target.'cfg(windows)'.dependencies]
 # Named directly because `#[windows::core::implement]` (UI Automation providers) expands to it.
 windows-core = "0.61"
 windows = { version = "0.61", features = [
@@ -58,7 +60,7 @@ windows = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-[build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
 embed-manifest = "1.4"
 embed-resource = "3"
 

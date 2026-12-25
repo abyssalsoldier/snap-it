@@ -2,6 +2,7 @@
 //! (Segoe UI, with fallbacks) through `ab_glyph`, and are turned into tiny-skia
 //! paths so text can be filled, outlined and transformed like any other shape.
 
+#[cfg(windows)]
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -15,11 +16,13 @@ struct Fonts {
     bold: Vec<FontVec>,
 }
 
+#[cfg(windows)]
 fn fonts_dir() -> PathBuf {
     let windir = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
     PathBuf::from(windir).join("Fonts")
 }
 
+#[cfg(windows)]
 fn load(names: &[&str]) -> Vec<FontVec> {
     let dir = fonts_dir();
     names
@@ -29,11 +32,57 @@ fn load(names: &[&str]) -> Vec<FontVec> {
         .collect()
 }
 
+#[cfg(windows)]
 fn fonts() -> &'static Fonts {
     static F: OnceLock<Fonts> = OnceLock::new();
     F.get_or_init(|| Fonts {
         regular: load(&["segoeui.ttf", "seguisym.ttf", "arial.ttf"]),
         bold: load(&["segoeuib.ttf", "seguisym.ttf", "arialbd.ttf"]),
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn load_paths(entries: &[(&str, u32)]) -> Vec<FontVec> {
+    entries
+        .iter()
+        .filter_map(|(path, index)| {
+            let data = std::fs::read(path).ok()?;
+            if path.ends_with(".ttc") {
+                FontVec::try_from_vec_and_index(data, *index).ok()
+            } else {
+                FontVec::try_from_vec(data).ok()
+            }
+        })
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn fonts() -> &'static Fonts {
+    static F: OnceLock<Fonts> = OnceLock::new();
+    F.get_or_init(|| Fonts {
+        regular: load_paths(&[
+            ("/System/Library/Fonts/SFNS.ttf", 0),
+            ("/System/Library/Fonts/Helvetica.ttc", 0),
+            ("/System/Library/Fonts/Supplemental/Arial.ttf", 0),
+            ("/System/Library/Fonts/Apple Symbols.ttf", 0),
+            ("/System/Library/Fonts/Supplemental/Apple Symbols.ttf", 0),
+        ]),
+        bold: load_paths(&[
+            ("/System/Library/Fonts/Supplemental/Arial Bold.ttf", 0),
+            ("/System/Library/Fonts/Helvetica.ttc", 1),
+            ("/System/Library/Fonts/SFNS.ttf", 0),
+            ("/System/Library/Fonts/Apple Symbols.ttf", 0),
+            ("/System/Library/Fonts/Supplemental/Apple Symbols.ttf", 0),
+        ]),
+    })
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn fonts() -> &'static Fonts {
+    static F: OnceLock<Fonts> = OnceLock::new();
+    F.get_or_init(|| Fonts {
+        regular: Vec::new(),
+        bold: Vec::new(),
     })
 }
 
