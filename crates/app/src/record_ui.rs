@@ -344,6 +344,8 @@ pub use win_impl::*;
 #[cfg(target_os = "macos")]
 mod mac_impl {
     use std::cell::RefCell;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
 
     use snapit_gfx::effects::rounded_rect;
     use snapit_gfx::tiny_skia::{FillRule, PathBuilder, Stroke, Transform};
@@ -356,8 +358,15 @@ mod mac_impl {
     use crate::ui::event::{CursorKind, MouseButton, UiEvent, WindowStyle};
     use crate::ui::platform::mac::{self, MacHandler, Win, WinHandle};
 
+    const AMBER: Rgba = Rgba::rgb(245, 158, 11);
+
+    enum StartState {
+        Starting { cancelled: Arc<AtomicBool>, ticks: u32 },
+        Running(Recorder),
+    }
+
     struct Active {
-        recorder: Recorder,
+        state: StartState,
         kind: Kind,
         windows: Vec<WinHandle>,
     }
@@ -397,15 +406,15 @@ mod mac_impl {
             &crate::naming::Vars { stamp: crate::naming::Stamp::now(), width: region.w as u32, height: region.h as u32, title: "Recording" },
         );
         let path = crate::naming::unique_path(&s.save_dir(), &name, kind.ext());
+        let out_path = path.clone();
         let r = &s.recording;
+        let cursor = r.cursor;
         let out = match kind {
             Kind::Mp4 => Output::Mp4 { path, fps: r.mp4_fps, bitrate_kbps: r.mp4_bitrate_kbps },
             Kind::Gif => Output::Gif { path, fps: r.gif_fps, max_seconds: r.gif_max_seconds },
         };
-        let recorder = match Recorder::start(mon.handle, mon.rect, region, r.cursor, out) {
-            Ok(rec) => rec,
-            Err(e) => return notify("Could not start recording", &e),
-        };
+        let mon_handle = mon.handle;
+        let mon_rect = mon.rect;
 
         let scale = mon.scale();
         let mut windows = Vec::new();
@@ -455,12 +464,77 @@ mod mac_impl {
             minimizable: false,
             ..Default::default()
         };
+        let cancelled = Arc::new(AtomicBool::new(false));
         if let Ok(h) = mac::create_window(pill_style, Box::new(Pill { scale, kind, bb: None, hover: None })) {
             mac::set_timer(h, 1, 250);
             mac::show(h, false);
             windows.push(h);
         }
-        ACTIVE.with(|a| *a.borrow_mut() = Some(Active { recorder, kind, windows }));
+        ACTIVE.with(|a| *a.borrow_mut() = Some(Active { state: StartState::Starting { cancelled: cancelled.clone(), ticks: 0 }, kind, windows }));
+
+        let worker_cancelled = cancelled.clone();
+        let spawn = std::thread::Builder::new().name("snapit-record-start".into()).spawn(move || {
+            let result = Recorder::start(mon_handle, mon_rect, region, cursor, out);
+            if worker_cancelled.load(Ordering::SeqCst) {
+                if let Ok(rec) = result {
+                    let _ = rec.stop().join();
+                }
+                let _ = std::fs::remove_file(&out_path);
+                return;
+            }
+            let cancelled_for_main = worker_cancelled.clone();
+            mac::dispatch_to_main(move || {
+                let is_current = ACTIVE.with(|a| {
+                    let borrow = a.borrow();
+                    matches!(
+                        borrow.as_ref().map(|a| &a.state),
+                        Some(StartState::Starting { cancelled: c, .. }) if Arc::ptr_eq(c, &cancelled_for_main)
+                    )
+                });
+                if !is_current || cancelled_for_main.load(Ordering::SeqCst) {
+                    if let Ok(rec) = result {
+                        std::thread::spawn(move || {
+                            let _ = rec.stop().join();
+                            let _ = std::fs::remove_file(&out_path);
+                        });
+                    } else {
+                        let _ = std::fs::remove_file(&out_path);
+                    }
+                    return;
+                }
+                match result {
+                    Ok(recorder) => {
+                        ACTIVE.with(|a| {
+                            if let Some(active) = a.borrow_mut().as_mut() {
+                                active.state = StartState::Running(recorder);
+                                for h in &active.windows {
+                                    mac::invalidate(*h);
+                                }
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        if let Some(active) = ACTIVE.with(|a| a.borrow_mut().take()) {
+                            for h in &active.windows {
+                                mac::kill_timer(*h, 1);
+                                mac::close(*h);
+                            }
+                        }
+                        let _ = std::fs::remove_file(&out_path);
+                        notify("Could not start recording", &e);
+                    }
+                }
+            });
+        });
+        if let Err(e) = spawn {
+            if let Some(active) = ACTIVE.with(|a| a.borrow_mut().take()) {
+                for h in &active.windows {
+                    mac::kill_timer(*h, 1);
+                    mac::close(*h);
+                }
+            }
+            notify("Could not start recording", &e.to_string());
+        }
     }
 
     pub fn stop(cancel: bool) {
@@ -469,8 +543,18 @@ mod mac_impl {
             mac::kill_timer(*h, 1);
             mac::close(*h);
         }
+        let recorder = match active.state {
+            StartState::Starting { cancelled, .. } => {
+                cancelled.store(true, Ordering::SeqCst);
+                if cancel {
+                    notify("Recording discarded", "Nothing was saved.");
+                }
+                return;
+            }
+            StartState::Running(rec) => rec,
+        };
         let kind = active.kind;
-        let handle = active.recorder.stop();
+        let handle = recorder.stop();
         std::thread::spawn(move || {
             let result = handle.join().unwrap_or_else(|_| Err("recording thread crashed".into()));
             if cancel {
@@ -560,7 +644,17 @@ mod mac_impl {
             let (cw, ch) = w.client_size();
             Backbuffer::ensure(&mut self.bb, cw.max(1) as u32, ch.max(1) as u32);
             let s = self.scale;
-            let (secs, frames) = ACTIVE.with(|a| a.borrow().as_ref().map(|a| (a.recorder.elapsed().as_secs(), a.recorder.frames())).unwrap_or((0, 0)));
+            enum PillView {
+                Starting(u32),
+                Running(u64, u32),
+            }
+            let view = ACTIVE.with(|a| {
+                a.borrow().as_ref().map(|a| match &a.state {
+                    StartState::Starting { ticks, .. } => PillView::Starting(*ticks),
+                    StartState::Running(rec) => PillView::Running(rec.elapsed().as_secs(), rec.frames()),
+                })
+            }).unwrap_or(PillView::Running(0, 0));
+            let is_starting = matches!(view, PillView::Starting(_));
             let buttons = self.buttons(cw, ch);
             if let Some(bb) = self.bb.as_mut() {
                 let mut pm = bb.pixmap();
@@ -570,16 +664,32 @@ mod mac_impl {
                 if let Some(border) = rounded_rect(0.5, 0.5, cw as f32 - 1.0, ch as f32 - 1.0, 8.0 * s) {
                     pm.stroke_path(&border, &t.border.paint(), &Stroke { width: 1.2, ..Default::default() }, id, None);
                 }
-                let blink = secs % 2 == 0 || frames == 0;
-                if blink {
-                    if let Some(halo) = PathBuilder::from_circle(18.0 * s, ch as f32 / 2.0, 9.0 * s) {
-                        pm.fill_path(&halo, &t.danger.with_alpha(55).paint(), FillRule::Winding, id, None);
+                let label = match view {
+                    PillView::Starting(ticks) => {
+                        let pulse = (ticks / 2) % 2 == 0;
+                        if pulse {
+                            if let Some(halo) = PathBuilder::from_circle(18.0 * s, ch as f32 / 2.0, 9.0 * s) {
+                                pm.fill_path(&halo, &AMBER.with_alpha(65).paint(), FillRule::Winding, id, None);
+                            }
+                        }
+                        if let Some(dot) = PathBuilder::from_circle(18.0 * s, ch as f32 / 2.0, 5.5 * s) {
+                            pm.fill_path(&dot, &AMBER.with_alpha(if pulse { 255 } else { 125 }).paint(), FillRule::Winding, id, None);
+                        }
+                        "Starting…".to_string()
                     }
-                }
-                if let Some(dot) = PathBuilder::from_circle(18.0 * s, ch as f32 / 2.0, 5.5 * s) {
-                    pm.fill_path(&dot, &t.danger.with_alpha(if blink { 255 } else { 110 }).paint(), FillRule::Winding, id, None);
-                }
-                let label = format!("{}  {:02}:{:02}", if self.kind == Kind::Gif { "GIF" } else { "REC" }, secs / 60, secs % 60);
+                    PillView::Running(secs, frames) => {
+                        let blink = secs % 2 == 0 || frames == 0;
+                        if blink {
+                            if let Some(halo) = PathBuilder::from_circle(18.0 * s, ch as f32 / 2.0, 9.0 * s) {
+                                pm.fill_path(&halo, &t.danger.with_alpha(55).paint(), FillRule::Winding, id, None);
+                            }
+                        }
+                        if let Some(dot) = PathBuilder::from_circle(18.0 * s, ch as f32 / 2.0, 5.5 * s) {
+                            pm.fill_path(&dot, &t.danger.with_alpha(if blink { 255 } else { 110 }).paint(), FillRule::Winding, id, None);
+                        }
+                        format!("{}  {:02}:{:02}", if self.kind == Kind::Gif { "GIF" } else { "REC" }, secs / 60, secs % 60)
+                    }
+                };
                 let ts = 13.5 * s;
                 let l = text::layout(&label, ts, true);
                 text::draw(&mut pm, &label, 33.0 * s, (ch as f32 - l.height) / 2.0, ts, true, t.text, None);
@@ -592,8 +702,9 @@ mod mac_impl {
                     let inset = r.w as f32 * 0.3;
                     match b {
                         PillBtn::Stop => {
+                            let color = if is_starting { t.danger.with_alpha(110) } else { t.danger };
                             if let Some(sq) = rounded_rect(r.x as f32 + inset, r.y as f32 + inset, r.w as f32 - inset * 2.0, r.h as f32 - inset * 2.0, 2.5) {
-                                pm.fill_path(&sq, &t.danger.paint(), FillRule::Winding, id, None);
+                                pm.fill_path(&sq, &color.paint(), FillRule::Winding, id, None);
                             }
                         }
                         PillBtn::Cancel => crate::ui::icons::draw(&mut pm, crate::ui::icons::Icon::Close, r.x as f32 + r.w as f32 * 0.15, r.y as f32 + r.h as f32 * 0.15, r.w as f32 * 0.7, t.text),
@@ -613,7 +724,21 @@ mod mac_impl {
             let (cw, ch) = w.client_size();
             match ev {
                 UiEvent::Timer { id: 1 } => {
-                    if ACTIVE.with(|a| a.borrow().as_ref().is_some_and(|a| a.recorder.is_finished())) {
+                    let finished = ACTIVE.with(|a| {
+                        let mut borrow = a.borrow_mut();
+                        if let Some(active) = borrow.as_mut() {
+                            match &mut active.state {
+                                StartState::Starting { ticks, .. } => {
+                                    *ticks = ticks.wrapping_add(1);
+                                    false
+                                }
+                                StartState::Running(rec) => rec.is_finished(),
+                            }
+                        } else {
+                            false
+                        }
+                    });
+                    if finished {
                         w.kill_timer(1);
                         app::post(Command::StopRecording(false));
                     }

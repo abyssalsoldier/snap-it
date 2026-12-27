@@ -79,9 +79,10 @@ pub fn notify(hwnd: HWND, title: &str, body: &str) {
 #[cfg(windows)]
 fn add_item(menu: HMENU, a: Action) -> Result<()> {
     let s = crate::app::settings();
+    let text = crate::i18n::t(a.label());
     let label = match s.hotkey_for(a) {
-        Some(k) => format!("{}\t{}", a.label(), k),
-        None => a.label().to_string(),
+        Some(k) => format!("{}\t{}", text, k),
+        None => text.to_string(),
     };
     unsafe { AppendMenuW(menu, MF_STRING, a.id() as usize, &HSTRING::from(label)) }
 }
@@ -107,9 +108,9 @@ pub fn show_menu(hwnd: HWND) -> Result<()> {
         if crate::app::settings().scrolling_capture {
             capture.push(CaptureScrolling);
         }
-        submenu(menu, "Capture", &capture)?;
-        submenu(menu, "Record", &[RecordMp4, RecordGif])?;
-        submenu(menu, "Tools", &[Ocr, ScanQr, MakeQr, ColorPicker, Ruler, OpenEditor])?;
+        submenu(menu, crate::i18n::t("Capture"), &capture)?;
+        submenu(menu, crate::i18n::t("Record"), &[RecordMp4, RecordGif])?;
+        submenu(menu, crate::i18n::t("Tools"), &[Ocr, ScanQr, MakeQr, ColorPicker, Ruler, OpenEditor])?;
         AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
         for a in [OpenHistory, OpenFolder, OpenSettings, ReportBug] {
             add_item(menu, a)?;
@@ -196,14 +197,15 @@ mod mac {
 
     fn format_item_label(a: Action) -> String {
         let s = crate::app::settings();
+        let text = crate::i18n::t(a.label());
         match s.hotkey_for(a) {
             Some(k) => {
                 let display = crate::hotkeys::Chord::parse(&k)
                     .map(|c| c.display())
                     .unwrap_or(k);
-                format!("{}   ({})", a.label(), display)
+                format!("{}   ({})", text, display)
             }
-            None => a.label().to_string(),
+            None => text.to_string(),
         }
     }
 
@@ -262,12 +264,12 @@ mod mac {
         if crate::app::settings().scrolling_capture {
             capture.push(CaptureScrolling);
         }
-        menu.addItem(&build_submenu(mtm, target, "Capture", &capture));
-        menu.addItem(&build_submenu(mtm, target, "Record", &[RecordMp4, RecordGif]));
+        menu.addItem(&build_submenu(mtm, target, crate::i18n::t("Capture"), &capture));
+        menu.addItem(&build_submenu(mtm, target, crate::i18n::t("Record"), &[RecordMp4, RecordGif]));
         menu.addItem(&build_submenu(
             mtm,
             target,
-            "Tools",
+            crate::i18n::t("Tools"),
             &[Ocr, ScanQr, MakeQr, ColorPicker, Ruler, OpenEditor],
         ));
         menu.addItem(&NSMenuItem::separatorItem(mtm));

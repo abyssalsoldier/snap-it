@@ -467,6 +467,40 @@ fn run(r: Rect) -> Result<(Pixmap, Stop, usize), String> {
     Ok((if attempt.up { flip(&image) } else { image }, stop, steps))
 }
 
+/// Converts a physical-pixel point to macOS CoreGraphics logical points relative
+/// to the display containing it. Guards against zero or non-finite scales.
+#[allow(dead_code)]
+fn physical_to_logical_point(
+    px: i32,
+    py: i32,
+    mon_rect: Rect,
+    mon_origin_pt: (f64, f64),
+    scale: f64,
+) -> (f64, f64) {
+    let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    (
+        mon_origin_pt.0 + (px - mon_rect.x) as f64 / s,
+        mon_origin_pt.1 + (py - mon_rect.y) as f64 / s,
+    )
+}
+
+/// Decides whether a running macOS scrolling capture should stop before the next step.
+#[allow(dead_code)]
+fn stop_reason(
+    stop_requested: bool,
+    esc_pressed: bool,
+    elapsed: Duration,
+    max_duration: Duration,
+) -> Option<Stop> {
+    if stop_requested || esc_pressed {
+        Some(Stop::User)
+    } else if elapsed > max_duration {
+        Some(Stop::Limit)
+    } else {
+        None
+    }
+}
+
 // ---------------- macOS (opt-in CGEventCreateScrollWheelEvent) ----------------
 
 #[cfg(target_os = "macos")]
@@ -475,26 +509,32 @@ mod mac {
     use std::ffi::c_void;
     use std::sync::{Mutex, OnceLock};
 
-    use objc2_core_foundation::CGPoint;
+    use objc2_core_foundation::{CGPoint, CGRect};
 
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
         fn AXIsProcessTrusted() -> bool;
+        fn CGDisplayBounds(display: u32) -> CGRect;
         fn CGEventCreateScrollWheelEvent(
             source: *const c_void,
             units: u32,
             wheel_count: u32,
             wheel1: i32,
         ) -> *mut c_void;
+        fn CGEventSetLocation(event: *mut c_void, location: CGPoint);
         fn CGEventPost(tap: u32, event: *mut c_void);
         fn CGEventCreate(source: *const c_void) -> *mut c_void;
         fn CGEventGetLocation(event: *const c_void) -> CGPoint;
+        fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
         fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> i32;
         fn CFRelease(cf: *const c_void);
     }
 
     const K_CG_SCROLL_EVENT_UNIT_LINE: u32 = 1;
     const K_CG_HID_EVENT_TAP: u32 = 0;
+    const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE: i32 = 0;
+    const K_VK_ESCAPE: u16 = 0x35;
+    const POLL_SLICE: Duration = Duration::from_millis(25);
 
     static DONE_HANDLER: OnceLock<Mutex<Option<Box<dyn Fn(Done) + Send + Sync + 'static>>>> =
         OnceLock::new();
@@ -511,7 +551,30 @@ mod mac {
         unsafe { AXIsProcessTrusted() }
     }
 
-    pub fn wheel(notches: i32) {
+    fn esc_pressed() -> bool {
+        unsafe { CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE, K_VK_ESCAPE) }
+    }
+
+    fn sleep_or_stop(total: Duration, started: std::time::Instant) -> Option<Stop> {
+        let deadline = std::time::Instant::now() + total;
+        loop {
+            if let Some(reason) = stop_reason(
+                STOP_REQUESTED.load(Ordering::Relaxed),
+                esc_pressed(),
+                started.elapsed(),
+                MAX_DURATION,
+            ) {
+                return Some(reason);
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            std::thread::sleep((deadline - now).min(POLL_SLICE));
+        }
+    }
+
+    fn wheel_at(notches: i32, pt: Option<CGPoint>) {
         if !has_accessibility() {
             return;
         }
@@ -525,10 +588,17 @@ mod mac {
                 lines,
             );
             if !ev.is_null() {
+                if let Some(loc) = pt {
+                    CGEventSetLocation(ev, loc);
+                }
                 CGEventPost(K_CG_HID_EVENT_TAP, ev);
                 CFRelease(ev);
             }
         }
+    }
+
+    pub fn wheel(notches: i32) {
+        wheel_at(notches, None);
     }
 
     fn cursor() -> CGPoint {
@@ -549,43 +619,88 @@ mod mac {
         }
     }
 
+    struct RestoreCursor(CGPoint);
+
+    impl Drop for RestoreCursor {
+        fn drop(&mut self) {
+            set_cursor(self.0.x, self.0.y);
+        }
+    }
+
+    fn target_point(r: Rect) -> CGPoint {
+        let (cx, cy) = r.center();
+        let mons = snapit_capture::monitors();
+        if let Some(m) = snapit_capture::monitor_at(&mons, cx, cy) {
+            let b = unsafe { CGDisplayBounds(m.handle as u32) };
+            let (tx, ty) = physical_to_logical_point(
+                cx,
+                cy,
+                m.rect,
+                (b.origin.x, b.origin.y),
+                m.scale() as f64,
+            );
+            CGPoint::new(tx, ty)
+        } else {
+            CGPoint::new(cx as f64, cy as f64)
+        }
+    }
+
     fn run(r: Rect) -> Result<(Pixmap, Stop, usize), String> {
         if !has_accessibility() {
             return Err("Scrolling capture requires Accessibility permission in System Settings > Privacy & Security > Accessibility.".into());
         }
-        let original = cursor();
+        if r.is_empty() {
+            return Err("empty capture area".into());
+        }
+        let _restore = RestoreCursor(cursor());
         let started = std::time::Instant::now();
-        std::thread::sleep(Duration::from_millis(250));
-        let (cx, cy) = r.center();
-        let mons = snapit_capture::monitors();
-        let scale = snapit_capture::monitor_at(&mons, cx, cy).map(|m| m.dpi as f64 / 96.0).unwrap_or(1.0);
+        if let Some(reason) = sleep_or_stop(Duration::from_millis(250), started) {
+            let st = Stitcher::new(snapit_capture::capture_rect(r, false)?);
+            let image = st.finish().ok_or_else(|| "nothing was captured".to_string())?;
+            return Ok((image, reason, 0));
+        }
+        let target = target_point(r);
         let notches = (r.h / 300).clamp(1, 3);
         let grab = |up: bool| snapit_capture::capture_rect(r, false).map(|f| if up { flip(&f) } else { f });
 
         let mut up = false;
-        set_cursor(cx as f64 / scale, cy as f64 / scale);
-        std::thread::sleep(Duration::from_millis(120));
+        set_cursor(target.x, target.y);
+        if let Some(reason) = sleep_or_stop(Duration::from_millis(120), started) {
+            let st = Stitcher::new(grab(up)?);
+            let image = st.finish().ok_or_else(|| "nothing was captured".to_string())?;
+            return Ok((image, reason, 0));
+        }
         let mut st = Stitcher::new(grab(up)?);
         let mut steps = 0usize;
         let mut stop = Stop::Limit;
 
         'outer: for _ in 0..MAX_STEPS {
-            if STOP_REQUESTED.load(Ordering::Relaxed) {
-                stop = Stop::User;
+            if let Some(reason) = stop_reason(
+                STOP_REQUESTED.load(Ordering::Relaxed),
+                esc_pressed(),
+                started.elapsed(),
+                MAX_DURATION,
+            ) {
+                stop = reason;
                 break;
             }
-            if started.elapsed() > MAX_DURATION {
+            set_cursor(target.x, target.y);
+            wheel_at(if up { -notches } else { notches }, Some(target));
+            if let Some(reason) = sleep_or_stop(Duration::from_millis(350), started) {
+                stop = reason;
                 break;
             }
-            set_cursor(cx as f64 / scale, cy as f64 / scale);
-            wheel(if up { -notches } else { notches });
-            std::thread::sleep(Duration::from_millis(350));
 
             let mut retried = false;
             loop {
                 let frame = grab(up)?;
-                if STOP_REQUESTED.load(Ordering::Relaxed) {
-                    stop = Stop::User;
+                if let Some(reason) = stop_reason(
+                    STOP_REQUESTED.load(Ordering::Relaxed),
+                    esc_pressed(),
+                    started.elapsed(),
+                    MAX_DURATION,
+                ) {
+                    stop = reason;
                     break 'outer;
                 }
                 match st.push(&frame) {
@@ -601,7 +716,10 @@ mod mac {
                     }
                     _ => {
                         retried = true;
-                        std::thread::sleep(Duration::from_millis(400));
+                        if let Some(reason) = sleep_or_stop(Duration::from_millis(400), started) {
+                            stop = reason;
+                            break 'outer;
+                        }
                     }
                 }
             }
@@ -610,7 +728,6 @@ mod mac {
                 break;
             }
         }
-        set_cursor(original.x, original.y);
         let image = st.finish().ok_or_else(|| "nothing was captured".to_string())?;
         Ok((if up { flip(&image) } else { image }, stop, steps))
     }
@@ -1229,5 +1346,57 @@ mod tests {
         let mut st = Stitcher::new(view(&p, 0, 6, 100, 0, 0));
         assert_eq!(st.push(&view(&p, 1500, 6, 100, 0, 0)), Push::NoMatch);
         assert_eq!(st.height(), 100, "a rejected frame adds nothing");
+    }
+
+    #[test]
+    fn physical_to_logical_point_handles_retina_and_offsets() {
+        // Primary 2x Retina display at origin (0, 0).
+        let primary = Rect::new(0, 0, 3024, 1964);
+        assert_eq!(
+            physical_to_logical_point(1000, 500, primary, (0.0, 0.0), 2.0),
+            (500.0, 250.0)
+        );
+        // Secondary 1x display positioned to the right in logical points.
+        let right = Rect::new(1512, 0, 1920, 1080);
+        assert_eq!(
+            physical_to_logical_point(2012, 300, right, (1512.0, 0.0), 1.0),
+            (2012.0, 300.0)
+        );
+        // Secondary 2x display positioned to the left of primary (negative origin).
+        let left = Rect::new(-3024, -200, 3024, 1964);
+        assert_eq!(
+            physical_to_logical_point(-2024, 0, left, (-1512.0, -100.0), 2.0),
+            (-1012.0, 0.0)
+        );
+        // Guard invalid scales back to 1.0.
+        for bad in [0.0, -2.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                physical_to_logical_point(100, 200, primary, (0.0, 0.0), bad),
+                (100.0, 200.0)
+            );
+        }
+    }
+
+    #[test]
+    fn stop_reason_prioritizes_user_and_esc_over_duration_limit() {
+        let max = Duration::from_secs(180);
+        assert_eq!(stop_reason(false, false, Duration::from_secs(0), max), None);
+        assert_eq!(stop_reason(false, false, max, max), None);
+        assert_eq!(
+            stop_reason(false, false, Duration::from_secs(181), max),
+            Some(Stop::Limit)
+        );
+        assert_eq!(
+            stop_reason(true, false, Duration::from_secs(181), max),
+            Some(Stop::User)
+        );
+        assert_eq!(
+            stop_reason(false, true, Duration::from_secs(10), max),
+            Some(Stop::User)
+        );
+        assert_eq!(
+            stop_reason(true, true, Duration::from_secs(181), max),
+            Some(Stop::User)
+        );
     }
 }

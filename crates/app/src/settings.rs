@@ -8,6 +8,7 @@ use snapit_gfx::{effects::Beautify, io::Format, Rect, Rgba};
 
 use crate::actions::Action;
 use crate::hotkeys::Chord;
+use crate::i18n::Language;
 
 /// What happens automatically after a capture (the configurable task chain).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,6 +252,8 @@ pub struct Settings {
     pub integration: Integration,
     pub theme: Theme,
     pub theme_preset: ThemePreset,
+    #[serde(default)]
+    pub language: Language,
     /// Opt-in: scrolling capture sends synthetic wheel input to the target window.
     pub scrolling_capture: bool,
     /// Developer mode: F9 in the region overlay saves what snapping sees (the raw
@@ -284,6 +287,7 @@ impl Default for Settings {
             integration: Integration::default(),
             theme: Theme::System,
             theme_preset: ThemePreset::Studio,
+            language: Language::System,
             scrolling_capture: false,
             developer_mode: false,
             last_region: None,

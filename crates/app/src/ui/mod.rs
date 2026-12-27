@@ -21,14 +21,13 @@ pub mod text_input;
 pub mod theme;
 pub mod tool_options;
 pub mod toolbar;
+pub mod welcome;
 pub mod widgets;
 
 #[cfg(windows)]
 pub mod a11y;
 #[cfg(windows)]
 pub mod chrome;
-#[cfg(windows)]
-pub mod welcome;
 
 /// Lightweight no-op accessibility stub for non-Windows builds.
 #[cfg(not(windows))]
@@ -171,45 +170,6 @@ pub mod chrome {
         pub fn release(&mut self, _hwnd: isize, _w: i32, _s: f32, _x: i32, _y: i32) -> bool { false }
         pub fn mouse_leave(&mut self) {}
         pub fn a11y_invoke(_hwnd: isize, _k: u32) -> bool { false }
-    }
-}
-
-#[cfg(target_os = "macos")]
-pub mod welcome {
-    pub const SETUP_VERSION: u32 = 1;
-
-    pub fn is_first_run() -> bool {
-        !crate::paths::settings_file().exists()
-    }
-
-    pub fn is_due(first_run: bool, s: &crate::settings::Settings) -> bool {
-        first_run || s.setup_version < SETUP_VERSION
-    }
-
-    /// Screen Recording permission status on macOS.
-    pub fn has_screen_permission() -> bool {
-        snapit_capture::has_screen_permission()
-    }
-
-    /// Opens macOS System Settings -> Privacy & Security -> Screen Recording.
-    pub fn open_screen_recording_settings() {
-        crate::shell::open_screen_recording_settings();
-    }
-
-    pub fn open() {
-        let s = crate::app::settings();
-        if !has_screen_permission() {
-            let _ = snapit_capture::request_screen_permission();
-        }
-        let body = if has_screen_permission() {
-            "Screen Recording permission is granted.\n\nDefault shortcuts:\n• Ctrl+Shift+1 — Capture Region\n• Ctrl+Shift+2 — Capture Fullscreen\n• Ctrl+Shift+3 — Capture Active Window\n• Ctrl+Shift+4 — Record MP4\n\nUse the menu bar icon anytime to capture or open Settings."
-        } else {
-            "Snap It needs Screen Recording permission to capture your screen.\n\nOpen System Settings → Privacy & Security → Screen Recording, enable Snap It, then relaunch.\n\nDefault shortcuts:\n• Ctrl+Shift+1 — Capture Region\n• Ctrl+Shift+2 — Capture Fullscreen\n• Ctrl+Shift+3 — Capture Active Window\n• Ctrl+Shift+4 — Record MP4"
-        };
-        super::dialogs::info(None, "Welcome to Snap It", body);
-        if s.setup_version < SETUP_VERSION {
-            crate::app::update_settings(|st| st.setup_version = SETUP_VERSION);
-        }
     }
 }
 

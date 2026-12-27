@@ -8,6 +8,7 @@ mod clipboard;
 mod commands;
 mod history;
 mod hotkeys;
+mod i18n;
 mod icon;
 mod instance;
 mod integration;
@@ -307,8 +308,10 @@ pub fn entry() -> Result<()> {
     instance::watch(hwnd);
     instance::publish();
 
+    let loaded = settings::Settings::load();
+    crate::i18n::set(loaded.language);
     app::init(app::State {
-        settings: std::rc::Rc::new(settings::Settings::load()),
+        settings: std::rc::Rc::new(loaded),
         main_hwnd: hwnd,
         overlay_open: false,
         last_saved: None,
@@ -662,8 +665,10 @@ mod mac_main {
         let first_run = ui::welcome::is_first_run();
         let _ = ui::platform::mac::init_app();
 
+        let loaded = settings::Settings::load();
+        crate::i18n::set(loaded.language);
         app::init(app::State {
-            settings: std::rc::Rc::new(settings::Settings::load()),
+            settings: std::rc::Rc::new(loaded),
             main_hwnd: 0,
             overlay_open: false,
             last_saved: None,
