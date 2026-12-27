@@ -19,13 +19,14 @@ use objc2_core_video::{
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCDisplay, SCShareableContent, SCStream, SCStreamConfiguration,
-    SCStreamOutput, SCStreamOutputType,
+    SCStreamDelegate, SCStreamOutput, SCStreamOutputType,
 };
 use snapit_gfx::Rect;
 
 struct FrameState {
     bytes: Vec<u8>,
     seq: u64,
+    stopped: bool,
 }
 
 struct DelegateIvars {
@@ -41,6 +42,15 @@ define_class!(
     struct StreamOutput;
 
     unsafe impl NSObjectProtocol for StreamOutput {}
+
+    unsafe impl SCStreamDelegate for StreamOutput {
+        #[unsafe(method(stream:didStopWithError:))]
+        fn stream_did_stop_with_error(&self, _stream: &SCStream, _error: &NSError) {
+            if let Ok(mut st) = self.ivars().state.lock() {
+                st.stopped = true;
+            }
+        }
+    }
 
     unsafe impl SCStreamOutput for StreamOutput {
         #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
@@ -206,18 +216,18 @@ impl Capture {
             config.setQueueDepth(3);
         }
 
+        let buf_len = w * h * 4;
+        let state = Arc::new(Mutex::new(FrameState { bytes: vec![0; buf_len], seq: 0, stopped: false }));
+        let output = StreamOutput::new(state.clone(), w, h);
+        let delegate_proto: &ProtocolObject<dyn SCStreamDelegate> = ProtocolObject::from_ref(&*output);
         let stream = unsafe {
             SCStream::initWithFilter_configuration_delegate(
                 SCStream::alloc(),
                 &filter,
                 &config,
-                None,
+                Some(delegate_proto),
             )
         };
-
-        let buf_len = w * h * 4;
-        let state = Arc::new(Mutex::new(FrameState { bytes: vec![0; buf_len], seq: 0 }));
-        let output = StreamOutput::new(state.clone(), w, h);
         let queue = DispatchQueue::new("com.jrankintech.snapit.sck", None);
         let output_proto: &ProtocolObject<dyn SCStreamOutput> = ProtocolObject::from_ref(&*output);
 
@@ -255,6 +265,9 @@ impl Capture {
         let Ok(st) = self.state.lock() else {
             return Ok(false);
         };
+        if st.stopped {
+            return Err("screen recording was stopped by macOS".into());
+        }
         if st.seq == self.seen_seq {
             return Ok(false);
         }

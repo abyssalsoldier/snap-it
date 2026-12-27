@@ -374,10 +374,7 @@ mod mac_impl {
         if is_recording() {
             stop(false);
         } else {
-            let mons = snapit_capture::monitors();
-            if let Some(m) = mons.first() {
-                start(kind, m.rect);
-            }
+            crate::ui::overlay::open(crate::ui::overlay::Mode::Record(kind));
         }
     }
 
@@ -450,6 +447,7 @@ mod mac_impl {
             title: "Snap It recording".into(),
             rect: Rect::new(px, py, pw, ph),
             borderless: true,
+            overlay: true,
             floating: true,
             topmost: true,
             no_activate: true,
@@ -468,6 +466,7 @@ mod mac_impl {
     pub fn stop(cancel: bool) {
         let Some(active) = ACTIVE.with(|a| a.borrow_mut().take()) else { return };
         for h in &active.windows {
+            mac::kill_timer(*h, 1);
             mac::close(*h);
         }
         let kind = active.kind;

@@ -272,30 +272,9 @@ pub fn run_event_loop() {
 
 /// Wakes the `NSApplication` event loop so `crate::drain()` runs promptly.
 pub fn wake_main_loop() {
-    let mtm = match MainThreadMarker::new() {
-        Some(m) => m,
-        None => {
-            // Dispatch asynchronously on the main queue when called from a worker thread.
-            dispatch_to_main(|| {
-                crate::drain();
-            });
-            return;
-        }
-    };
-    let app = NSApplication::sharedApplication(mtm);
-    if let Some(ev) = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
-        objc2_app_kit::NSEventType::ApplicationDefined,
-        NSPoint::new(0.0, 0.0),
-        NSEventModifierFlags::empty(),
-        0.0,
-        0,
-        None,
-        0,
-        0,
-        0,
-    ) {
-        app.postEvent_atStart(&ev, false);
-    }
+    // Dispatch on the main queue so the trampoline runs `crate::drain()` on the next
+    // run-loop turn (both from worker threads and non-reentrantly from UI handlers).
+    dispatch_to_main(|| {});
 }
 
 /// Posts a closure to run on the main thread (used by worker threads to deliver results).
@@ -430,6 +409,11 @@ define_class!(
 
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _ev: Option<&NSEvent>) -> bool {
             true
         }
 

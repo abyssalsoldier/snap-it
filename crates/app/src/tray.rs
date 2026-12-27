@@ -301,6 +301,7 @@ mod mac {
         TRAY.with(|t| {
             *t.borrow_mut() = Some(TrayState { item, target });
         });
+        ensure_notify_auth();
         Ok(())
     }
 
@@ -338,6 +339,26 @@ mod mac {
         }
     }
 
+    fn ensure_notify_auth() {
+        static REQUESTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        if !is_bundled_app() {
+            return;
+        }
+        REQUESTED.get_or_init(|| {
+            objc2::rc::autoreleasepool(|_| unsafe {
+                let Some(center_cls) = AnyClass::get(c"UNUserNotificationCenter") else { return };
+                let center: *mut AnyObject = msg_send![center_cls, currentNotificationCenter];
+                if center.is_null() {
+                    return;
+                }
+                // UNAuthorizationOptionAlert (1 << 2)
+                let opts: usize = 1 << 2;
+                let block = block2::RcBlock::new(|_granted: objc2::runtime::Bool, _err: *mut AnyObject| {});
+                let _: () = msg_send![center, requestAuthorizationWithOptions: opts, completionHandler: &*block];
+            });
+        });
+    }
+
     /// Posts a macOS notification via `UNUserNotificationCenter` when running inside a
     /// bundled `.app`. Unbundled dev/CLI binaries fall back to logging so AppKit never
     /// raises `NSInternalInconsistencyException`.
@@ -346,6 +367,9 @@ mod mac {
             crate::log(&format!("notify: {title} — {body}"));
             return;
         }
+        ensure_notify_auth();
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let title_owned = title.to_string();
         let body_owned = body.to_string();
         objc2::rc::autoreleasepool(|_| unsafe {
@@ -365,7 +389,7 @@ mod mac {
             let _: () = msg_send![content, setTitle: &*ns_title];
             let _: () = msg_send![content, setBody: &*ns_body];
 
-            let ident = NSString::from_str("com.jrankintech.snapit.notify");
+            let ident = NSString::from_str(&format!("com.jrankintech.snapit.notify.{n}"));
             let nil_trigger: *mut AnyObject = std::ptr::null_mut();
             let req: *mut AnyObject = msg_send![
                 req_cls,
