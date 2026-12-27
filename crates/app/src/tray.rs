@@ -341,6 +341,30 @@ mod mac {
         }
     }
 
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "SnapItNotifyDelegate"]
+        struct NotifyDelegate;
+
+        impl NotifyDelegate {
+            #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
+            fn will_present(
+                &self,
+                _center: *mut AnyObject,
+                _notification: *mut AnyObject,
+                completion_handler: &block2::DynBlock<dyn Fn(usize)>,
+            ) {
+                // UNNotificationPresentationOptionBanner (1 << 4) | UNNotificationPresentationOptionList (1 << 3)
+                completion_handler.call(((1 << 4) | (1 << 3),));
+            }
+        }
+    );
+
+    thread_local! {
+        static NOTIFY_DELEGATE: RefCell<Option<Retained<NotifyDelegate>>> = const { RefCell::new(None) };
+    }
+
     fn ensure_notify_auth() {
         static REQUESTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
         if !is_bundled_app() {
@@ -352,6 +376,11 @@ mod mac {
                 let center: *mut AnyObject = msg_send![center_cls, currentNotificationCenter];
                 if center.is_null() {
                     return;
+                }
+                if let Some(mtm) = MainThreadMarker::new() {
+                    let del: Retained<NotifyDelegate> = msg_send![NotifyDelegate::alloc(mtm), init];
+                    let _: () = msg_send![center, setDelegate: &*del];
+                    NOTIFY_DELEGATE.with(|slot| *slot.borrow_mut() = Some(del));
                 }
                 // UNAuthorizationOptionAlert (1 << 2)
                 let opts: usize = 1 << 2;

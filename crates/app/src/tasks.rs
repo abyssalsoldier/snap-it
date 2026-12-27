@@ -32,7 +32,7 @@ pub fn finish(cap: Capture, how: Finish) {
     let s = app::settings();
     let tasks = match how {
         Finish::Tasks => s.tasks_for(cap.kind),
-        Finish::Copy => Tasks { copy: true, save: false, open_editor: false, pin: false, notify: false, sound: false },
+        Finish::Copy => Tasks { copy: true, save: false, open_editor: false, pin: false, notify: s.tasks_for(cap.kind).notify, sound: false },
         Finish::Save => Tasks { copy: false, save: true, open_editor: false, pin: false, notify: true, sound: false },
         Finish::Pin => Tasks { copy: false, save: false, open_editor: false, pin: true, notify: false, sound: false },
         Finish::Editor => Tasks { copy: false, save: false, open_editor: true, pin: false, notify: false, sound: false },
