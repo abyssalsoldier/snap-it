@@ -1,13 +1,19 @@
 //! Screen recording, entirely in-process (no FFmpeg, no child processes, no audio).
 //!
-//! Frames come from **Windows.Graphics.Capture** (the OS-sanctioned capture API,
-//! which shows the system capture border while recording). They are cropped on
-//! the GPU to the selected region, then either encoded to H.264 MP4 through
-//! **Media Foundation** or streamed into an animated GIF, re-encoding only the
-//! part of each frame that changed.
+//! On Windows, frames come from **Windows.Graphics.Capture** and encode through
+//! **Media Foundation**. On macOS, frames come from **ScreenCaptureKit** and
+//! encode through **AVAssetWriter** (VideoToolbox hardware H.264). On both
+//! platforms, animated GIF output is streamed and re-encodes only changed
+//! regions.
 
 mod gif_out;
+#[cfg(windows)]
 mod mp4;
+#[cfg(target_os = "macos")]
+mod mp4_mac;
+#[cfg(target_os = "macos")]
+mod sck;
+#[cfg(windows)]
 mod wgc;
 
 use std::path::PathBuf;
@@ -52,15 +58,19 @@ trait Sink {
     fn finish(self: Box<Self>) -> Result<(), String>;
 }
 
-/// Keeps the multithreaded COM apartment alive for the whole process. WinRT activation
-/// factories are cached process-wide, so letting the MTA shut down when a recording
-/// thread exits would leave the next recording with a dangling factory.
+/// Keeps the multithreaded COM apartment alive for the whole process on Windows.
+/// WinRT activation factories are cached process-wide, so letting the MTA shut
+/// down when a recording thread exits would leave the next recording with a
+/// dangling factory. On macOS this is a no-op.
 pub fn ensure_mta() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| unsafe {
-        // The usage count is never decremented, so the MTA lives until process exit.
-        let _ = windows::Win32::System::Com::CoIncrementMTAUsage();
-    });
+    #[cfg(windows)]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| unsafe {
+            // The usage count is never decremented, so the MTA lives until process exit.
+            let _ = windows::Win32::System::Com::CoIncrementMTAUsage();
+        });
+    }
 }
 
 pub struct Recorder {
@@ -87,7 +97,7 @@ impl Recorder {
         let (s2, f2) = (stop.clone(), frames.clone());
         let thread = std::thread::Builder::new()
             .name("snapit-record".into())
-            .spawn(move || run(monitor, local, cursor, out, s2, f2, ready_tx))
+            .spawn(move || run(monitor, monitor_rect, local, cursor, out, s2, f2, ready_tx))
             .map_err(|e| e.to_string())?;
         // Wait for capture to start so errors surface immediately.
         match ready_rx.recv_timeout(Duration::from_secs(10)) {
@@ -131,6 +141,7 @@ impl Drop for Recorder {
 
 fn run(
     monitor: isize,
+    #[cfg_attr(windows, allow(unused_variables))] monitor_rect: Rect,
     region: Rect,
     cursor: bool,
     out: Output,
@@ -138,13 +149,28 @@ fn run(
     frames: Arc<AtomicU32>,
     ready: std::sync::mpsc::Sender<Result<(), String>>,
 ) -> Result<Stats, String> {
+    #[cfg(windows)]
     unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
     }
+    let fps = out.fps();
     let setup = (|| {
+        #[cfg(windows)]
         let cap = wgc::Capture::new(monitor, region, cursor)?;
+        #[cfg(target_os = "macos")]
+        let cap = sck::Capture::new(monitor, monitor_rect, region, cursor, fps)?;
         let sink: Box<dyn Sink> = match &out {
-            Output::Mp4 { path, fps, bitrate_kbps } => Box::new(mp4::Mp4::new(path, region.w as u32, region.h as u32, (*fps).clamp(1, 60), *bitrate_kbps)?),
+            Output::Mp4 { path, fps, bitrate_kbps } => {
+                let fps = (*fps).clamp(1, 60);
+                #[cfg(windows)]
+                {
+                    Box::new(mp4::Mp4::new(path, region.w as u32, region.h as u32, fps, *bitrate_kbps)?)
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    Box::new(mp4_mac::Mp4::new(path, region.w as u32, region.h as u32, fps, *bitrate_kbps)?)
+                }
+            }
             Output::Gif { path, fps, .. } => Box::new(gif_out::GifOut::new(path, region.w as u32, region.h as u32, (*fps).clamp(1, 50))?),
         };
         Ok::<_, String>((cap, sink))
@@ -160,7 +186,6 @@ fn run(
         }
     };
 
-    let fps = out.fps();
     let interval = Duration::from_secs_f64(1.0 / fps as f64);
     let limit = match &out {
         Output::Gif { max_seconds, .. } => Some(Duration::from_secs((*max_seconds).max(1) as u64)),
@@ -205,10 +230,12 @@ fn run(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
     use super::*;
 
     /// Records ~1.5 s of a small corner of the primary monitor to MP4 and GIF.
     /// Ignored by default because Windows shows its capture border while it runs.
+    #[cfg(windows)]
     #[test]
     #[ignore]
     fn records_mp4_and_gif() {

@@ -7,10 +7,15 @@ use std::path::PathBuf;
 use snapit_gfx::effects::rounded_rect;
 use snapit_gfx::tiny_skia::{FillRule, Pixmap, PixmapMut, Stroke, Transform};
 use snapit_gfx::{text, Rect};
+#[cfg(windows)]
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+#[cfg(windows)]
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+#[cfg(windows)]
 use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, FOS_PICKFOLDERS, SIGDN_FILESYSPATH};
+#[cfg(windows)]
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, IsIconic, LoadCursorW, SetCursor, SetForegroundWindow, ShowWindow, HTCLIENT,
     IDC_ARROW, IDC_HAND, IDC_IBEAM, SW_RESTORE, SW_SHOW, WM_CHAR, WM_COMMAND, WM_DESTROY,
@@ -20,15 +25,30 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SYSKEYUP, WS_CAPTION, WS_MINIMIZEBOX, WS_SYSMENU, WINDOW_EX_STYLE,
 };
 
-use super::a11y::{Access, Action as AxAction, Node, Role};
+use super::a11y::{Access, Node, Role};
+#[cfg(windows)]
+use super::a11y::Action as AxAction;
 use super::chrome::Chrome;
 use super::icons::{self, Icon};
+#[cfg(windows)]
 use super::text_input::place_ime;
 use super::theme::{self, Theme as UiTheme};
 use super::widgets::{self, BtnStyle, TextInput};
 use super::a11y::vk::*;
+#[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
-use super::{backbuffer, Backbuffer, Handler, Win};
+#[cfg(windows)]
+use super::{backbuffer, Handler};
+use super::backbuffer::Backbuffer;
+use super::Win;
+#[cfg(target_os = "macos")]
+use super::event::{CursorKind, Key, MouseButton, UiEvent, WindowStyle};
+#[cfg(target_os = "macos")]
+use super::platform::mac::{self, MacHandler, WinHandle};
+#[cfg(windows)]
+type Owner = HWND;
+#[cfg(not(windows))]
+type Owner = isize;
 use crate::actions::Action;
 use crate::app::{self, Command};
 use crate::settings::{Settings, Theme as PrefTheme, ThemePreset, Workflow};
@@ -239,15 +259,26 @@ struct SettingsWin {
 }
 
 pub fn open() {
-    let existing = OPEN.with(|o| o.get());
-    if existing != 0 {
-        unsafe {
-            let h = HWND(existing as *mut _);
-            let minimised = IsIconic(h).as_bool();
-            let _ = ShowWindow(h, if minimised { SW_RESTORE } else { SW_SHOW });
-            let _ = SetForegroundWindow(h);
+    #[cfg(windows)]
+    {
+        let existing = OPEN.with(|o| o.get());
+        if existing != 0 {
+            unsafe {
+                let h = HWND(existing as *mut _);
+                let minimised = IsIconic(h).as_bool();
+                let _ = ShowWindow(h, if minimised { SW_RESTORE } else { SW_SHOW });
+                let _ = SetForegroundWindow(h);
+            }
+            return;
         }
-        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let existing = OPEN.with(|o| o.get());
+        if existing != 0 {
+            mac::show(WinHandle(existing), true);
+            return;
+        }
     }
     let s = (*app::settings()).clone();
     let dir = s.save_dir.clone().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
@@ -270,7 +301,7 @@ pub fn open() {
     let r = Rect::new(work.x + (work.w - w) / 2, work.y + (work.h - h) / 2, w, h.min(work.h));
 
     let sw = SettingsWin {
-        save_dir: TextInput::new(dir, "Default (Pictures\\Snap It)", false, false),
+        save_dir: TextInput::new(dir, if cfg!(target_os = "macos") { "Default (Pictures/Snap It)" } else { "Default (Pictures\\Snap It)" }, false, false),
         pattern: TextInput::new(s.filename_pattern.clone(), "%y-%mo-%d_%h-%mi-%s", false, false),
         format,
         jpeg_q: TextInput::new(s.jpeg_quality.to_string(), "90", true, false),
@@ -321,14 +352,34 @@ pub fn open() {
         ax: Access::default(),
     };
 
-    let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    match super::create("SnapItSettings", WINDOW_EX_STYLE(0), style, "Snap It Settings", r, None, Box::new(sw)) {
-        Ok(hwnd) => {
-            Chrome::init(hwnd);
-            OPEN.with(|o| o.set(hwnd.0 as isize));
-            super::show(hwnd, true);
+    #[cfg(windows)]
+    {
+        let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        match super::create("SnapItSettings", WINDOW_EX_STYLE(0), style, "Snap It Settings", r, None, Box::new(sw)) {
+            Ok(hwnd) => {
+                Chrome::init(hwnd);
+                OPEN.with(|o| o.set(hwnd.0 as isize));
+                super::show(hwnd, true);
+            }
+            Err(e) => crate::log(&format!("settings: {e}")),
         }
-        Err(e) => crate::log(&format!("settings: {e}")),
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let style = WindowStyle {
+            class: "SnapItSettings",
+            title: "Snap It Settings".into(),
+            rect: r,
+            resizable: true,
+            ..Default::default()
+        };
+        match mac::create_window(style, Box::new(sw)) {
+            Ok(h) => {
+                OPEN.with(|o| o.set(h.0));
+                mac::show(h, true);
+            }
+            Err(e) => crate::log(&format!("settings: {e}")),
+        }
     }
 }
 
@@ -377,7 +428,8 @@ impl SettingsWin {
         })
     }
 
-    fn browse(&mut self, hwnd: HWND) {
+    #[cfg(windows)]
+    fn browse(&mut self, hwnd: Owner) {
         unsafe {
             let Ok(dlg) = CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) else { return };
             if let Ok(opts) = dlg.GetOptions() {
@@ -393,6 +445,13 @@ impl SettingsWin {
                     }
                 }
             }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn browse(&mut self, hwnd: Owner) {
+        if let Some(p) = super::dialogs::pick_folder(Some(hwnd)) {
+            self.save_dir.set(p.to_string_lossy().into_owned());
         }
     }
 
@@ -481,13 +540,19 @@ impl SettingsWin {
         Ok(s)
     }
 
+    #[cfg(windows)]
+    fn owner(w: &Win) -> Owner { w.hwnd }
+    #[cfg(not(windows))]
+    fn owner(w: &Win) -> Owner { w.handle.0 }
+
     fn save(&mut self, w: &mut Win) {
+        let owner = Self::owner(w);
         match self.collect() {
             Ok(next) => {
                 let prev = app::settings();
                 let errors = crate::integration::apply(&prev.integration, &next.integration);
                 if let Err(e) = next.save() {
-                    super::dialogs::info(Some(w.hwnd), "Snap It", &format!("Could not save settings.\n{e}"));
+                    super::dialogs::info(Some(owner), "Snap It", &format!("Could not save settings.\n{e}"));
                     return;
                 }
                 let theme_changed = prev.theme != next.theme || prev.theme_preset != next.theme_preset;
@@ -498,23 +563,30 @@ impl SettingsWin {
                     super::broadcast_theme();
                 }
                 if !errors.is_empty() {
-                    super::dialogs::info(Some(w.hwnd), "Snap It", &errors.join("\n"));
+                    super::dialogs::info(Some(owner), "Snap It", &errors.join("\n"));
                 }
                 w.close();
             }
-            Err(e) => super::dialogs::info(Some(w.hwnd), "Snap It", &e),
+            Err(e) => super::dialogs::info(Some(owner), "Snap It", &e),
         }
     }
 
     // ---------- Rendering ----------
 
-    fn render(&mut self, hwnd: HWND) {
-        let mut rc = RECT::default();
-        unsafe {
-            let _ = GetClientRect(hwnd, &mut rc);
+    fn render(&mut self, hwnd: Owner) {
+        #[cfg(windows)]
+        {
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut rc);
+            }
+            self.client = (rc.right.max(1), rc.bottom.max(1));
+            self.scale = super::dpi_scale(hwnd);
         }
-        self.client = (rc.right.max(1), rc.bottom.max(1));
-        self.scale = super::dpi_scale(hwnd);
+        #[cfg(target_os = "macos")]
+        {
+            self.scale = super::dpi_scale(WinHandle(hwnd));
+        }
         Backbuffer::ensure(&mut self.bb, self.client.0 as u32, self.client.1 as u32);
         let Some(mut bb) = self.bb.take() else { return };
         self.hits.clear();
@@ -1207,7 +1279,7 @@ impl SettingsWin {
             Hit::Btn(id) => match id {
                 BTN_SAVE => self.save(w),
                 BTN_CANCEL => w.close(),
-                BTN_BROWSE => self.browse(w.hwnd),
+                BTN_BROWSE => self.browse(Self::owner(w)),
                 BTN_CHECK_NOW => {
                     let repo = self.repo.value.trim().to_string();
                     app::update_settings(|s| s.integration.update_repo = repo);
@@ -1233,7 +1305,7 @@ impl SettingsWin {
     }
 
     fn on_click(&mut self, w: &mut Win, x: i32, y: i32) {
-        if self.chrome.release(w.hwnd, self.client.0, self.scale, x, y) {
+        if self.chrome.release(Self::owner(w), self.client.0, self.scale, x, y) {
             w.invalidate();
             return;
         }
@@ -1293,6 +1365,7 @@ impl SettingsWin {
     }
 }
 
+#[cfg(windows)]
 impl Handler for SettingsWin {
     fn snapshot(&self) -> Option<Pixmap> {
         self.bb.as_ref()?.to_pixmap()
@@ -1539,6 +1612,166 @@ impl Handler for SettingsWin {
                 None
             }
             _ => None,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl MacHandler for SettingsWin {
+    fn snapshot(&self) -> Option<Pixmap> {
+        self.bb.as_ref()?.to_pixmap()
+    }
+
+    fn event(&mut self, w: &mut Win, ev: UiEvent) {
+        match ev {
+            UiEvent::Create | UiEvent::Show | UiEvent::Paint | UiEvent::Resize { .. } => {
+                self.client = w.client_size();
+                self.scale = w.dpi_scale();
+                self.render(w.handle.0);
+                if let Some(bb) = self.bb.as_ref() {
+                    w.present(bb);
+                }
+            }
+            UiEvent::ThemeChanged => {
+                self.theme = theme::current();
+                w.invalidate();
+            }
+            UiEvent::FocusLost => {
+                if matches!(self.focused, Some(Field::Hotkey(_))) {
+                    self.set_focus(None);
+                    w.invalidate();
+                }
+            }
+            UiEvent::FocusGained => {
+                if let (None, Some(Hit::Hotkey(i))) = (self.focused, self.ax.focus.and_then(decode)) {
+                    self.set_focus(Some(Field::Hotkey(i)));
+                    w.invalidate();
+                }
+            }
+            UiEvent::MouseLeave => {
+                self.hover = None;
+                w.invalidate();
+            }
+            UiEvent::MouseMove { x, y, .. } => {
+                let mut dirty = false;
+                if let Some(ti) = self.focused.and_then(|f| self.text_input_mut(f)) {
+                    dirty |= ti.mouse_move(x, y).handled();
+                }
+                let h = self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h);
+                if h != self.hover {
+                    self.hover = h;
+                    dirty = true;
+                }
+                let cur = match self.hover {
+                    Some(Hit::Text(_)) => CursorKind::IBeam,
+                    Some(_) => CursorKind::Hand,
+                    None => CursorKind::Arrow,
+                };
+                w.set_cursor(cur);
+                if dirty {
+                    w.invalidate();
+                }
+            }
+            UiEvent::MouseDown { button: MouseButton::Left, x, y, mods, clicks } => {
+                if let Some((_, Hit::Text(f))) = self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).copied() {
+                    self.focus(Some(key(Hit::Text(f))), false);
+                    if let Some(ti) = self.text_input_mut(f) {
+                        ti.mouse_down(x, y, mods.shift, clicks >= 2);
+                    }
+                    w.invalidate();
+                }
+            }
+            UiEvent::MouseUp { button: MouseButton::Left, x, y, .. } => {
+                if let Some(ti) = self.focused.and_then(|f| self.text_input_mut(f)) {
+                    if ti.dragging() {
+                        ti.mouse_up();
+                        w.invalidate();
+                        return;
+                    }
+                }
+                self.on_click(w, x, y);
+            }
+            UiEvent::Wheel { delta, .. } => {
+                let next = (self.scroll - delta as f32 * 0.6 * self.scale).clamp(0.0, self.max_scroll());
+                if (next - self.scroll).abs() > 0.5 {
+                    self.scroll = next;
+                    w.invalidate();
+                }
+            }
+            UiEvent::KeyDown { key: k, vk, mods, .. } => {
+                let ctrl = mods.primary();
+                let shift = mods.shift;
+                let alt = mods.alt;
+                if vk == VK_TAB && !ctrl && !alt {
+                    let next = self.ax.next(shift);
+                    self.focus(next, true);
+                    w.invalidate();
+                    return;
+                }
+                if let Some(Field::Hotkey(i)) = self.focused {
+                    if k == Key::Escape {
+                        self.set_focus(None);
+                        w.invalidate();
+                        return;
+                    }
+                    if let Some(new_val) = widgets::handle_hotkey_msg(false, vk) {
+                        self.hotkeys[i] = new_val;
+                        w.invalidate();
+                    }
+                    return;
+                }
+                if vk == VK_TAB && ctrl {
+                    let n = TABS.len();
+                    let h = Hit::Nav(if shift { (self.tab + n - 1) % n } else { (self.tab + 1) % n });
+                    self.focus(Some(key(h)), true);
+                    self.activate(w, h);
+                    return;
+                }
+                if let Some(ti) = self.focused.and_then(|f| self.text_input_mut(f)) {
+                    if ti.on_key(vk, ctrl, shift).handled() {
+                        w.invalidate();
+                        return;
+                    }
+                }
+                if k == Key::Escape {
+                    if self.focused.is_some() {
+                        self.set_focus(None);
+                        w.invalidate();
+                    } else {
+                        w.close();
+                    }
+                    return;
+                }
+                if self.control_key(w, vk) {
+                    w.invalidate();
+                }
+            }
+            UiEvent::KeyUp { vk, .. } => {
+                if let Some(Field::Hotkey(i)) = self.focused {
+                    if let Some(new_val) = widgets::handle_hotkey_msg(true, vk) {
+                        self.hotkeys[i] = new_val;
+                        w.invalidate();
+                    }
+                }
+            }
+            UiEvent::Char { ch, .. } => {
+                if let Some(ti) = self.focused.and_then(|f| self.text_input_mut(f)) {
+                    let mut buf = [0u16; 2];
+                    let mut handled = false;
+                    for u in ch.encode_utf16(&mut buf) {
+                        handled |= ti.on_char(*u).handled();
+                    }
+                    if handled {
+                        w.invalidate();
+                    }
+                }
+            }
+            UiEvent::Close => {
+                theme::set_preview(None);
+                widgets::resume_hotkeys();
+                OPEN.with(|o| o.set(0));
+            }
+            _ => {}
         }
     }
 }

@@ -15,10 +15,15 @@ use snapit_annotate::{self as ann, Bx, History, Item, Shape, Sticker, Style, Too
 use snapit_gfx::effects::{self, BEAUTIFY_PRESETS};
 use snapit_gfx::tiny_skia::{FilterQuality, Pattern, PathBuilder, Pixmap, PixmapMut, PixmapPaint, SpreadMode, Stroke, StrokeDash, Transform, Paint, FillRule};
 use snapit_gfx::{blit_rect, io, pixel_at, text, PointF, Rect, Rgba};
+#[cfg(windows)]
 use windows::core::HSTRING;
+#[cfg(windows)]
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+#[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+#[cfg(windows)]
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetClientRect, LoadCursorW,
     PostMessageW, SetCursor, SetForegroundWindow, SetWindowTextW, TrackPopupMenu,
@@ -31,21 +36,40 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::chrome::Chrome;
-use super::dialogs::{self, Answer};
+use super::dialogs;
+#[cfg(windows)]
+use super::dialogs::Answer;
 use super::icons::Icon;
 use super::text_caret::{TextCaret, TextUndo, Typed};
 use super::theme::{self, Theme};
 use super::tool_options::{ColorHit, ColorPopup, Opt, OptHit, OptionsBar, Values};
 use super::toolbar::{self, StickerPopup, Toolbar};
-use super::{backbuffer, Backbuffer, Handler, Win};
+#[cfg(windows)]
+use super::{backbuffer, Handler};
+use super::backbuffer::Backbuffer;
+use super::Win;
+#[cfg(target_os = "macos")]
+use super::event::{CursorKind, MouseButton, UiEvent, WindowStyle};
+#[cfg(target_os = "macos")]
+use super::platform::mac::{self, MacHandler, WinHandle};
 use crate::settings::ToolOptions;
 use crate::app::{self, Command};
 
+#[cfg(windows)]
+type Owner = HWND;
+#[cfg(not(windows))]
+type Owner = isize;
+
+#[cfg(windows)]
 pub const WM_EDITOR_INSERT: u32 = WM_APP + 20;
 /// Self-test: save the current image (same as the Save button).
+#[cfg(windows)]
 pub const WM_EDITOR_TEST_SAVE: u32 = WM_APP + 21;
 /// Self-test: returns the canvas size as `(width << 16) | height`.
+#[cfg(windows)]
 pub const WM_EDITOR_TEST_SIZE: u32 = WM_APP + 22;
+#[cfg(target_os = "macos")]
+const CMD_EDITOR_INSERT: u16 = 0xED10;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -213,6 +237,7 @@ fn create(image: Pixmap, path: Option<PathBuf>, items: Vec<Item>, blank: bool) {
     };
 
     // Size the window to the image, within 85% of the monitor work area.
+    #[cfg(windows)]
     let (cx, cy) = {
         let mut p = POINT::default();
         unsafe {
@@ -220,6 +245,8 @@ fn create(image: Pixmap, path: Option<PathBuf>, items: Vec<Item>, blank: bool) {
         }
         (p.x, p.y)
     };
+    #[cfg(not(windows))]
+    let (cx, cy) = crate::commands::cursor();
     let mons = snapit_capture::monitors();
     let mon = snapit_capture::monitor_at(&mons, cx, cy).cloned();
     let (work, sc) = mon.map(|m| (m.work, m.scale())).unwrap_or((Rect::new(0, 0, 1280, 800), 1.0));
@@ -229,6 +256,7 @@ fn create(image: Pixmap, path: Option<PathBuf>, items: Vec<Item>, blank: bool) {
     let h = (ih + chrome_h).clamp((640.0 * sc) as i32, work.h * 85 / 100);
     let r = Rect::new(work.x + (work.w - w) / 2, work.y + (work.h - h) / 2, w, h);
 
+    #[cfg(windows)]
     match super::create("SnapItEditor", WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, "Snap It Editor", r, None, Box::new(ed)) {
         Ok(hwnd) => {
             Chrome::init(hwnd);
@@ -237,9 +265,28 @@ fn create(image: Pixmap, path: Option<PathBuf>, items: Vec<Item>, blank: bool) {
         }
         Err(e) => crate::log(&format!("editor: {e}")),
     }
+    #[cfg(target_os = "macos")]
+    {
+        let style = WindowStyle {
+            class: "SnapItEditor",
+            title: "Snap It Editor".into(),
+            rect: r,
+            resizable: true,
+            minimizable: true,
+            ..Default::default()
+        };
+        match mac::create_window(style, Box::new(ed)) {
+            Ok(h) => {
+                EDITORS.with(|m| m.borrow_mut().insert(id, h.0));
+                mac::show(h, true);
+            }
+            Err(e) => crate::log(&format!("editor: {e}")),
+        }
+    }
 }
 
 /// Delivers an image to editor `id` (posted, so it never re-enters the editor's handler).
+#[cfg(windows)]
 pub fn insert(id: u64, image: Pixmap) {
     let Some(h) = EDITORS.with(|m| m.borrow().get(&id).copied()) else { return };
     let raw = Box::into_raw(Box::new(image));
@@ -248,6 +295,18 @@ pub fn insert(id: u64, image: Pixmap) {
             drop(Box::from_raw(raw));
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    static PENDING_INSERTS: RefCell<HashMap<u64, Vec<Pixmap>>> = RefCell::new(HashMap::new());
+}
+
+#[cfg(target_os = "macos")]
+pub fn insert(id: u64, image: Pixmap) {
+    let Some(h) = EDITORS.with(|m| m.borrow().get(&id).copied()) else { return };
+    PENDING_INSERTS.with(|m| m.borrow_mut().entry(id).or_default().push(image));
+    mac::dispatch_event(WinHandle(h), UiEvent::Command { id: CMD_EDITOR_INSERT });
 }
 
 fn palette_buttons() -> Vec<toolbar::Button<EBtn>> {
@@ -466,12 +525,20 @@ impl Editor {
         self.history.push((self.base.clone(), before));
     }
 
-    fn update_title(&self, hwnd: HWND) {
+    #[cfg(windows)]
+    fn owner(w: &Win) -> Owner { w.hwnd }
+    #[cfg(not(windows))]
+    fn owner(w: &Win) -> Owner { w.handle.0 }
+
+    fn update_title(&self, hwnd: Owner) {
         let name = self.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Untitled".into());
         let t = format!("{}{} — Snap It Editor", name, if self.dirty { " •" } else { "" });
+        #[cfg(windows)]
         unsafe {
             let _ = SetWindowTextW(hwnd, &HSTRING::from(t));
         }
+        #[cfg(target_os = "macos")]
+        mac::set_title(WinHandle(hwnd), &t);
     }
 
     // ---------- editing operations ----------
@@ -683,7 +750,7 @@ impl Editor {
     }
 
     /// Ctrl+O: opens an image file here if the canvas is blank, else in a new editor window.
-    fn open_file(&mut self, hwnd: HWND) {
+    fn open_file(&mut self, hwnd: Owner) {
         let Some(p) = dialogs::open_image(Some(hwnd)) else { return };
         match io::load(&p) {
             Ok(img) if self.is_blank() => self.place_image(img, Some(p)),
@@ -730,7 +797,7 @@ impl Editor {
         }
     }
 
-    fn save(&mut self, hwnd: HWND) -> bool {
+    fn save(&mut self, hwnd: Owner) -> bool {
         if let Some(p) = self.path.clone().filter(|p| io::Format::from_path(p).is_some()) {
             return self.save_to(p);
         }
@@ -749,7 +816,7 @@ impl Editor {
         ok
     }
 
-    fn save_as(&mut self, hwnd: HWND) -> bool {
+    fn save_as(&mut self, hwnd: Owner) -> bool {
         let s = app::settings();
         let suggested = self.path.clone().unwrap_or_else(|| s.save_dir().join(format!("Snap.{}", s.format.ext())));
         let ok = match dialogs::save_image(Some(hwnd), &suggested) {
@@ -760,7 +827,8 @@ impl Editor {
         ok
     }
 
-    fn popup_menu(&self, hwnd: HWND, at: Rect, build: impl FnOnce(windows::Win32::UI::WindowsAndMessaging::HMENU)) -> usize {
+    #[cfg(windows)]
+    fn popup_menu(&self, hwnd: Owner, at: Rect, build: impl FnOnce(windows::Win32::UI::WindowsAndMessaging::HMENU)) -> usize {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else { return 0 };
             build(menu);
@@ -772,7 +840,8 @@ impl Editor {
         }
     }
 
-    fn effects_menu(&mut self, hwnd: HWND) {
+    #[cfg(windows)]
+    fn effects_menu(&mut self, hwnd: Owner) {
         let at = self.top.button_bounds(EBtn::Effects).unwrap_or_default();
         let add = |m, id: usize, s: &str| unsafe {
             let _ = AppendMenuW(m, MF_STRING, id, &HSTRING::from(s));
@@ -804,13 +873,57 @@ impl Editor {
         }
     }
 
-    fn image_menu(&mut self, hwnd: HWND) {
+    #[cfg(target_os = "macos")]
+    fn effects_menu(&mut self, _hwnd: Owner) {
+        let mut items = vec![
+            (FX_BEAUTIFY, "Beautify: Indigo → pink"),
+            (FX_BEAUTIFY + 1, "Beautify: Teal → blue"),
+            (FX_BEAUTIFY + 2, "Beautify: Sunset"),
+            (FX_BEAUTIFY + 3, "Beautify: Graphite"),
+            (0, "---"),
+            (FX_BORDER, "Add border (current colour)"),
+            (FX_SHADOW, "Drop shadow"),
+            (FX_ROUND, "Rounded corners"),
+            (0, "---"),
+        ];
+        for (i, (_, name)) in RESIZE.iter().enumerate() {
+            items.push((FX_RESIZE + i, *name));
+        }
+        items.extend([
+            (0, "---"),
+            (FX_ROT_CW, "Rotate right"),
+            (FX_ROT_CCW, "Rotate left"),
+            (FX_FLIP_H, "Flip horizontal"),
+            (FX_FLIP_V, "Flip vertical"),
+        ]);
+        let id = mac_popup_menu(&items);
+        if id != 0 {
+            self.effect(id);
+        }
+    }
+
+    #[cfg(windows)]
+    fn image_menu(&mut self, hwnd: Owner) {
         let at = self.palette.button_bounds(EBtn::Image).unwrap_or_default();
         let id = self.popup_menu(hwnd, Rect::new(at.right(), at.y - at.h, 0, at.h), |m| unsafe {
             let _ = AppendMenuW(m, MF_STRING, IMG_FILE, &HSTRING::from("From file…"));
             let _ = AppendMenuW(m, MF_STRING, IMG_CLIP, &HSTRING::from("From clipboard"));
             let _ = AppendMenuW(m, MF_STRING, IMG_SCREEN, &HSTRING::from("From screen…"));
         });
+        self.apply_image_menu(hwnd, id);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn image_menu(&mut self, hwnd: Owner) {
+        let id = mac_popup_menu(&[
+            (IMG_FILE, "From file…"),
+            (IMG_CLIP, "From clipboard"),
+            (IMG_SCREEN, "From screen…"),
+        ]);
+        self.apply_image_menu(hwnd, id);
+    }
+
+    fn apply_image_menu(&mut self, hwnd: Owner, id: usize) {
         match id {
             IMG_FILE => {
                 if let Some(p) = dialogs::open_image(Some(hwnd)) {
@@ -841,10 +954,10 @@ impl Editor {
                 self.popup = if self.popup == Popup::Stickers { Popup::None } else { Popup::Stickers };
                 self.tool = ETool::Ann(Tool::Sticker(self.sticker));
             }
-            EBtn::Image => self.image_menu(w.hwnd),
+            EBtn::Image => self.image_menu(Self::owner(w)),
             EBtn::Undo => self.undo(),
             EBtn::Redo => self.redo(),
-            EBtn::Effects => self.effects_menu(w.hwnd),
+            EBtn::Effects => self.effects_menu(Self::owner(w)),
             EBtn::Fit => {
                 self.fit = true;
                 self.fit_view();
@@ -853,21 +966,21 @@ impl Editor {
                 let img = self.flattened();
                 match crate::clipboard::set_image(&img) {
                     Ok(()) => app::post(Command::Notify { title: "Copied to clipboard".into(), body: format!("{} × {}", img.width(), img.height()) }),
-                    Err(e) => dialogs::info(Some(w.hwnd), "Snap It", &e),
+                    Err(e) => dialogs::info(Some(Self::owner(w)), "Snap It", &e),
                 }
             }
             EBtn::Save => {
-                self.save(w.hwnd);
+                self.save(Self::owner(w));
             }
             EBtn::SaveAs => {
-                self.save_as(w.hwnd);
+                self.save_as(Self::owner(w));
             }
             EBtn::Pin => {
                 let img = self.flattened();
                 app::post(Command::Pin { image: img, at: None });
             }
         }
-        self.update_title(w.hwnd);
+        self.update_title(Self::owner(w));
     }
 
     fn color_popup(&self, o: Opt) -> ColorPopup {
@@ -977,7 +1090,7 @@ impl Editor {
                 self.set_values(v, o);
             }
         }
-        self.update_title(w.hwnd);
+        self.update_title(Self::owner(w));
     }
 
     fn on_color(&mut self, w: &mut Win, o: Opt, h: ColorHit) {
@@ -986,14 +1099,14 @@ impl Editor {
         let c = match h {
             ColorHit::Color(c) => Some(c),
             ColorHit::None => None,
-            ColorHit::Custom => match dialogs::choose_color(w.hwnd, v.swatch(o).unwrap_or(Rgba::WHITE)) {
+            ColorHit::Custom => match dialogs::choose_color(Self::owner(w), v.swatch(o).unwrap_or(Rgba::WHITE)) {
                 Some(c) => Some(c),
                 None => return,
             },
         };
         v.set_swatch(o, c);
         self.set_values(v, o);
-        self.update_title(w.hwnd);
+        self.update_title(Self::owner(w));
     }
 
     /// Corner handles (screen space) of the selected box-shaped item.
@@ -1049,6 +1162,7 @@ impl Editor {
         if !self.canvas().contains(x, y) {
             return;
         }
+        #[cfg(windows)]
         unsafe {
             SetCapture(w.hwnd);
         }
@@ -1172,6 +1286,7 @@ impl Editor {
     }
 
     fn mouse_up(&mut self, _w: &mut Win) {
+        #[cfg(windows)]
         unsafe {
             let _ = ReleaseCapture();
         }
@@ -1259,7 +1374,7 @@ impl Editor {
                     self.place_image(img, None);
                 }
             }
-            0x4F if ctrl => self.open_file(w.hwnd),
+            0x4F if ctrl => self.open_file(Self::owner(w)),
             0x30 if ctrl => {
                 self.fit = true;
                 self.fit_view();
@@ -1299,7 +1414,7 @@ impl Editor {
             }
             _ => {}
         }
-        self.update_title(w.hwnd);
+        self.update_title(Self::owner(w));
     }
 
     fn char_input(&mut self, c: u32) {
@@ -1312,6 +1427,7 @@ impl Editor {
         }
     }
 
+    #[cfg(windows)]
     fn cursor_shape(&self) -> windows::core::PCWSTR {
         let (x, y) = self.cursor;
         if !self.canvas().contains(x, y) || self.popup_rect().is_some_and(|r| r.contains(x, y)) {
@@ -1338,7 +1454,7 @@ impl Editor {
 
     // ---------- drawing ----------
 
-    fn render(&mut self, hwnd: HWND) {
+    fn render(&mut self, hwnd: Owner) {
         let (cw, ch) = (self.client.0.max(1) as u32, self.client.1.max(1) as u32);
         Backbuffer::ensure(&mut self.bb, cw, ch);
         let interacting = !matches!(self.drag, Drag::None);
@@ -1358,7 +1474,7 @@ impl Editor {
         self.bb = Some(bb);
     }
 
-    fn draw(&mut self, pm: &mut PixmapMut, hwnd: HWND, interacting: bool) {
+    fn draw(&mut self, pm: &mut PixmapMut, hwnd: Owner, interacting: bool) {
         let t = self.theme;
         let t = &t;
         let s = self.s();
@@ -1561,6 +1677,7 @@ fn tool_options_empty(t: Tool) -> bool {
     super::tool_options::options_for(t).is_empty() && !matches!(t, Tool::Pointer)
 }
 
+#[cfg(windows)]
 impl Handler for Editor {
     fn snapshot(&self) -> Option<Pixmap> {
         self.bb.as_ref()?.to_pixmap()
@@ -1599,7 +1716,7 @@ impl Handler for Editor {
                     theme::apply_titlebar(w.hwnd, &self.theme);
                 }
                 self.layout();
-                self.update_title(w.hwnd);
+                self.update_title(Self::owner(w));
                 Some(LRESULT(0))
             }
             WM_GETMINMAXINFO => {
@@ -1720,7 +1837,7 @@ impl Handler for Editor {
             WM_EDITOR_INSERT => {
                 let img = unsafe { Box::from_raw(lp.0 as *mut Pixmap) };
                 self.place_image(*img, None);
-                self.update_title(w.hwnd);
+                self.update_title(Self::owner(w));
                 unsafe {
                     let _ = SetForegroundWindow(w.hwnd);
                 }
@@ -1752,5 +1869,199 @@ impl Handler for Editor {
         };
         w.invalidate();
         r
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mac_popup_menu(items: &[(usize, &str)]) -> usize {
+    use objc2::rc::Retained;
+    use objc2::runtime::NSObject;
+    use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
+    use objc2_app_kit::{NSEvent, NSMenu, NSMenuItem};
+    use objc2_foundation::NSString;
+
+    thread_local! {
+        static PICKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "SnapItEditorMenuTarget"]
+        struct EditorMenuTarget;
+
+        impl EditorMenuTarget {
+            #[unsafe(method(pick:))]
+            fn pick(&self, sender: &NSMenuItem) {
+                PICKED.with(|p| p.set(sender.tag().max(0) as usize));
+            }
+        }
+    );
+
+    let Some(mtm) = MainThreadMarker::new() else { return 0 };
+    PICKED.with(|p| p.set(0));
+    let target: Retained<EditorMenuTarget> = unsafe { msg_send![EditorMenuTarget::alloc(mtm), init] };
+    let menu = NSMenu::new(mtm);
+    let empty = NSString::from_str("");
+    for &(id, label) in items {
+        if id == 0 && label == "---" {
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+            continue;
+        }
+        let title = NSString::from_str(label);
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &title,
+                Some(sel!(pick:)),
+                &empty,
+            )
+        };
+        item.setTag(id as isize);
+        unsafe { item.setTarget(Some(&target)) };
+        menu.addItem(&item);
+    }
+    let pt = NSEvent::mouseLocation();
+    let _ = menu.popUpMenuPositioningItem_atLocation_inView(None, pt, None);
+    PICKED.with(|p| p.get())
+}
+
+#[cfg(target_os = "macos")]
+impl Editor {
+    fn cursor_kind(&self) -> CursorKind {
+        let (x, y) = self.cursor;
+        if !self.canvas().contains(x, y) || self.popup_rect().is_some_and(|r| r.contains(x, y)) {
+            return CursorKind::Arrow;
+        }
+        if self.space || matches!(self.drag, Drag::Pan { .. }) {
+            return CursorKind::Hand;
+        }
+        match self.tool {
+            ETool::Ann(Tool::Pointer) => {
+                if let Some(h) = self.handle_at(x, y) {
+                    return if h % 2 == 0 { CursorKind::SizeNWSE } else { CursorKind::SizeNESW };
+                }
+                if ann::hit_test(&self.items, self.to_img(x, y)).is_some() {
+                    CursorKind::SizeAll
+                } else {
+                    CursorKind::Hand
+                }
+            }
+            ETool::Ann(Tool::Text) => CursorKind::IBeam,
+            _ => CursorKind::Cross,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl MacHandler for Editor {
+    fn snapshot(&self) -> Option<Pixmap> {
+        self.bb.as_ref()?.to_pixmap()
+    }
+
+    fn event(&mut self, w: &mut Win, ev: UiEvent) {
+        match ev {
+            UiEvent::Create | UiEvent::Show | UiEvent::Resize { .. } => {
+                self.client = w.client_size();
+                self.scale = w.dpi_scale();
+                self.layout();
+                self.update_title(w.handle.0);
+                self.render(w.handle.0);
+                if let Some(bb) = self.bb.as_ref() {
+                    w.present(bb);
+                }
+            }
+            UiEvent::Paint => {
+                self.render(w.handle.0);
+                if let Some(bb) = self.bb.as_ref() {
+                    w.present(bb);
+                }
+            }
+            UiEvent::ThemeChanged => {
+                self.theme = super::theme::current();
+                w.invalidate();
+            }
+            UiEvent::FocusGained => {
+                self.reload_saved_options();
+                w.invalidate();
+            }
+            UiEvent::MouseMove { x, y, .. } => {
+                self.mouse_move(x, y);
+                w.set_cursor(self.cursor_kind());
+                w.invalidate();
+            }
+            UiEvent::MouseDown { button: MouseButton::Left, x, y, clicks, .. } => {
+                self.mouse_down(w, x, y, clicks >= 2);
+                w.set_cursor(self.cursor_kind());
+                w.invalidate();
+            }
+            UiEvent::MouseUp { button: MouseButton::Left, .. } => {
+                self.mouse_up(w);
+                w.set_cursor(self.cursor_kind());
+                w.invalidate();
+            }
+            UiEvent::MouseDown { button: MouseButton::Middle, x, y, .. } => {
+                self.drag = Drag::Pan { start: (x, y), off0: self.off };
+                w.invalidate();
+            }
+            UiEvent::MouseUp { button: MouseButton::Middle, .. } => {
+                self.mouse_up(w);
+                w.invalidate();
+            }
+            UiEvent::MouseDown { button: MouseButton::Right, .. } => {
+                self.commit_text();
+                self.selected = None;
+                self.popup = Popup::None;
+                w.invalidate();
+            }
+            UiEvent::Wheel { delta, x, y, mods } => {
+                let stepper = self.options_bar().stepper_at(x, y);
+                if let (Some(o), Some(tool)) = (stepper, self.opt_tool()) {
+                    let mut v = self.values();
+                    if v.step(o, if delta > 0 { 1 } else { -1 }, tool) {
+                        self.set_values(v, o);
+                    }
+                } else if mods.primary() {
+                    self.zoom_at(if delta > 0 { 1.25 } else { 0.8 }, x, y);
+                } else {
+                    let step = delta as f32 / 120.0 * 60.0 * self.s();
+                    if mods.shift {
+                        self.off.0 += step;
+                    } else {
+                        self.off.1 += step;
+                    }
+                    self.fit = false;
+                }
+                w.invalidate();
+            }
+            UiEvent::KeyDown { vk, .. } => {
+                self.key_down(w, vk as u16);
+                w.invalidate();
+            }
+            UiEvent::KeyUp { vk, .. } => {
+                if vk == 0x20 {
+                    self.space = false;
+                    w.invalidate();
+                }
+            }
+            UiEvent::Char { ch, .. } => {
+                self.char_input(ch as u32);
+                w.invalidate();
+            }
+            UiEvent::Command { id: CMD_EDITOR_INSERT } => {
+                let imgs = PENDING_INSERTS.with(|m| m.borrow_mut().remove(&self.id)).unwrap_or_default();
+                for img in imgs {
+                    self.insert_image(img);
+                }
+                self.update_title(w.handle.0);
+                w.invalidate();
+            }
+            UiEvent::Close => {
+                let id = self.id;
+                EDITORS.with(|m| m.borrow_mut().remove(&id));
+                PENDING_INSERTS.with(|m| m.borrow_mut().remove(&id));
+            }
+            _ => {}
+        }
     }
 }

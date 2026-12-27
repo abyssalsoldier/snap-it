@@ -288,6 +288,14 @@ impl Default for Settings {
             developer_mode: false,
             last_region: None,
             history_limit: 500,
+            #[cfg(target_os = "macos")]
+            workflows: vec![
+                Workflow::new("Ctrl+Shift+1", Action::CaptureRegion),
+                Workflow::new("Ctrl+Shift+2", Action::CaptureFullscreen),
+                Workflow::new("Ctrl+Shift+3", Action::CaptureActiveWindow),
+                Workflow::new("Ctrl+Shift+4", Action::RecordMp4),
+            ],
+            #[cfg(not(target_os = "macos"))]
             workflows: vec![
                 Workflow::new("PrintScreen", Action::CaptureRegion),
                 Workflow::new("Ctrl+PrintScreen", Action::CaptureFullscreen),

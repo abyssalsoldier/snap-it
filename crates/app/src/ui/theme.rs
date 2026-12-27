@@ -6,12 +6,16 @@ use std::cell::Cell;
 
 use snapit_gfx::tiny_skia::{GradientStop, LinearGradient, Paint, Point, SpreadMode, Transform};
 use snapit_gfx::Rgba;
+#[cfg(windows)]
 use windows::core::w;
+#[cfg(windows)]
 use windows::Win32::Foundation::HWND;
+#[cfg(windows)]
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
+#[cfg(windows)]
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 
 use crate::settings::{Theme as Pref, ThemePreset};
@@ -595,6 +599,7 @@ pub fn preset_meta(id: ThemePreset) -> &'static PresetMeta {
     PRESETS.iter().find(|p| p.id == id).unwrap_or(&PRESETS[0])
 }
 
+#[cfg(windows)]
 pub fn system_is_dark() -> bool {
     let mut v: u32 = 1;
     let mut size = 4u32;
@@ -610,6 +615,27 @@ pub fn system_is_dark() -> bool {
         )
     };
     ok.is_ok() && v == 0
+}
+
+#[cfg(target_os = "macos")]
+pub fn system_is_dark() -> bool {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication};
+    use objc2_foundation::NSArray;
+    if let Some(mtm) = MainThreadMarker::new() {
+        let app = NSApplication::sharedApplication(mtm);
+        let appearance = app.effectiveAppearance();
+        let names = unsafe { NSArray::from_slice(&[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) };
+        if let Some(best) = appearance.bestMatchFromAppearancesWithNames(&names) {
+            return best.to_string().contains("Dark");
+        }
+    }
+    false
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn system_is_dark() -> bool {
+    false
 }
 
 thread_local! {
@@ -649,6 +675,7 @@ pub fn current() -> Theme {
 }
 
 /// Applies Windows 10/11 DWM frame styling (dark mode, rounded corners, border colour).
+#[cfg(windows)]
 pub fn apply_titlebar(hwnd: HWND, t: &Theme) {
     let dark: u32 = t.dark as u32;
     let corner: u32 = DWMWCP_ROUND.0 as u32;
@@ -657,6 +684,20 @@ pub fn apply_titlebar(hwnd: HWND, t: &Theme) {
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, 4);
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as *const _, 4);
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border_cref as *const _ as *const _, 4);
+    }
+}
+
+/// Applies macOS Light/Dark `NSAppearance` to a window handle (`NSWindow` pointer as `isize`).
+#[cfg(target_os = "macos")]
+pub fn apply_titlebar(handle: isize, t: &Theme) {
+    if handle == 0 {
+        return;
+    }
+    use objc2_app_kit::{NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSWindow};
+    let name = unsafe { if t.dark { NSAppearanceNameDarkAqua } else { NSAppearanceNameAqua } };
+    if let Some(app) = NSAppearance::appearanceNamed(name) {
+        let win = unsafe { &*(handle as *const NSWindow) };
+        win.setAppearance(Some(&app));
     }
 }
 

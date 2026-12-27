@@ -14,9 +14,33 @@ pub struct Stamp {
 }
 
 impl Stamp {
+    #[cfg(windows)]
     pub fn now() -> Stamp {
         let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
         Stamp { year: t.wYear, month: t.wMonth, day: t.wDay, hour: t.wHour, minute: t.wMinute, second: t.wSecond, millis: t.wMilliseconds }
+    }
+
+    #[cfg(unix)]
+    pub fn now() -> Stamp {
+        let dur = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let secs = dur.as_secs() as libc::time_t;
+        let millis = dur.subsec_millis() as u16;
+        let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+        let tm = unsafe {
+            libc::localtime_r(&secs, tm.as_mut_ptr());
+            tm.assume_init()
+        };
+        Stamp {
+            year: (tm.tm_year + 1900) as u16,
+            month: (tm.tm_mon + 1) as u16,
+            day: tm.tm_mday as u16,
+            hour: tm.tm_hour as u16,
+            minute: tm.tm_min as u16,
+            second: tm.tm_sec as u16,
+            millis,
+        }
     }
 }
 

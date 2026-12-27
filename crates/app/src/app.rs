@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use snapit_gfx::{tiny_skia::Pixmap, Rect};
+#[cfg(windows)]
 use windows::Win32::Foundation::HWND;
 
 use crate::actions::Action;
@@ -72,7 +73,10 @@ pub enum Click {
 
 pub struct State {
     pub settings: Rc<Settings>,
+    #[cfg(windows)]
     pub main_hwnd: HWND,
+    #[cfg(not(windows))]
+    pub main_hwnd: isize,
     pub overlay_open: bool,
     pub last_saved: Option<PathBuf>,
     pub last_image: Option<Rc<Pixmap>>,
@@ -100,7 +104,13 @@ pub fn settings() -> Rc<Settings> {
     with(|s| s.settings.clone())
 }
 
+#[cfg(windows)]
 pub fn main_hwnd() -> HWND {
+    with(|s| s.main_hwnd)
+}
+
+#[cfg(not(windows))]
+pub fn main_hwnd() -> isize {
     with(|s| s.main_hwnd)
 }
 

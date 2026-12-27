@@ -9,9 +9,13 @@ use std::cell::Cell;
 use snapit_gfx::effects::rounded_rect;
 use snapit_gfx::tiny_skia::{FillRule, FilterQuality, Pixmap, PixmapPaint, Stroke, Transform};
 use snapit_gfx::{text, Rect, Rgba};
+#[cfg(windows)]
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+#[cfg(windows)]
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+#[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, LoadCursorW, SetCursor, SetForegroundWindow, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_IBEAM, WM_CHAR,
     WM_DESTROY, WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK,
@@ -19,14 +23,29 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SYSKEYDOWN, WINDOW_EX_STYLE, WS_CAPTION, WS_MINIMIZEBOX, WS_SYSMENU,
 };
 
-use super::a11y::{vk::*, Access, Action as AxAction, Node, Role};
+use super::a11y::{vk::*, Access, Node, Role};
+#[cfg(windows)]
+use super::a11y::Action as AxAction;
 use super::chrome::Chrome;
 use super::icons::Icon;
+#[cfg(windows)]
 use super::text_input::place_ime;
 use super::theme::{self, Theme};
 use super::widgets::{self, BtnStyle, TextInput};
-use super::{backbuffer, Backbuffer, Handler, Win};
+#[cfg(windows)]
+use super::{backbuffer, Handler};
+use super::backbuffer::Backbuffer;
+use super::Win;
+#[cfg(target_os = "macos")]
+use super::event::{CursorKind, Key, MouseButton, UiEvent, WindowStyle};
+#[cfg(target_os = "macos")]
+use super::platform::mac::{self, MacHandler, WinHandle};
 use crate::app::{self, Command};
+
+#[cfg(windows)]
+type Owner = HWND;
+#[cfg(not(windows))]
+type Owner = isize;
 
 thread_local! {
     static OPEN: Cell<isize> = const { Cell::new(0) };
@@ -67,9 +86,12 @@ struct QrDialog {
 pub fn open() {
     let existing = OPEN.with(|o| o.get());
     if existing != 0 {
+        #[cfg(windows)]
         unsafe {
             let _ = SetForegroundWindow(HWND(existing as *mut _));
         }
+        #[cfg(target_os = "macos")]
+        mac::show(WinHandle(existing), true);
         return;
     }
     let mons = snapit_capture::monitors();
@@ -97,6 +119,7 @@ pub fn open() {
     };
     d.regenerate();
 
+    #[cfg(windows)]
     if let Ok(hwnd) = super::create(
         "SnapItQr",
         WINDOW_EX_STYLE(0),
@@ -109,6 +132,21 @@ pub fn open() {
         Chrome::init(hwnd);
         OPEN.with(|o| o.set(hwnd.0 as isize));
         super::show(hwnd, true);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let style = WindowStyle {
+            class: "SnapItQr",
+            title: "Make QR code".into(),
+            rect: r,
+            resizable: false,
+            minimizable: true,
+            ..Default::default()
+        };
+        if let Ok(h) = mac::create_window(style, Box::new(d)) {
+            OPEN.with(|o| o.set(h.0));
+            mac::show(h, true);
+        }
     }
 }
 
@@ -143,13 +181,20 @@ impl QrDialog {
         self.code = if t.is_empty() { None } else { crate::tools::make_qr(t, 8) };
     }
 
-    fn render(&mut self, hwnd: HWND) {
-        let mut rc = RECT::default();
-        unsafe {
-            let _ = GetClientRect(hwnd, &mut rc);
+    fn render(&mut self, hwnd: Owner) {
+        #[cfg(windows)]
+        {
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut rc);
+            }
+            self.client = (rc.right.max(1), rc.bottom.max(1));
+            self.scale = super::dpi_scale(hwnd);
         }
-        self.client = (rc.right.max(1), rc.bottom.max(1));
-        self.scale = super::dpi_scale(hwnd);
+        #[cfg(target_os = "macos")]
+        {
+            self.scale = mac::dpi_scale(WinHandle(hwnd));
+        }
         Backbuffer::ensure(&mut self.bb, self.client.0 as u32, self.client.1 as u32);
         let Some(mut bb) = self.bb.take() else { return };
         self.ax.begin();
@@ -251,7 +296,7 @@ impl QrDialog {
         self.ax.publish(hwnd);
     }
 
-    fn run_action(&self, hwnd: HWND, btn: QrBtn) {
+    fn run_action(&self, hwnd: Owner, btn: QrBtn) {
         let Some(img) = self.code.clone() else { return };
         match btn {
             QrBtn::Copy => {
@@ -272,6 +317,7 @@ impl QrDialog {
     }
 }
 
+#[cfg(windows)]
 impl Handler for QrDialog {
     fn snapshot(&self) -> Option<Pixmap> {
         self.bb.as_ref()?.to_pixmap()
@@ -461,6 +507,122 @@ impl Handler for QrDialog {
                 None
             }
             _ => None,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl MacHandler for QrDialog {
+    fn snapshot(&self) -> Option<Pixmap> {
+        self.bb.as_ref()?.to_pixmap()
+    }
+
+    fn event(&mut self, w: &mut Win, ev: UiEvent) {
+        match ev {
+            UiEvent::Create | UiEvent::Show | UiEvent::Paint | UiEvent::Resize { .. } => {
+                self.client = w.client_size();
+                self.scale = w.dpi_scale();
+                self.render(w.handle.0);
+                if let Some(bb) = self.bb.as_ref() {
+                    w.present(bb);
+                }
+            }
+            UiEvent::ThemeChanged => {
+                self.theme = theme::current();
+                w.invalidate();
+            }
+            UiEvent::MouseLeave => {
+                self.hover_input = false;
+                self.hover_btn = None;
+                w.invalidate();
+            }
+            UiEvent::MouseMove { x, y, .. } => {
+                let mut dirty = self.input.mouse_move(x, y).handled();
+                let hi = self.input_rect().contains(x, y);
+                let hb = self.buttons().into_iter().find(|(_, r, ..)| r.contains(x, y)).map(|(b, ..)| b);
+                if hi != self.hover_input || hb != self.hover_btn {
+                    self.hover_input = hi;
+                    self.hover_btn = hb;
+                    dirty = true;
+                }
+                let cur = if self.hover_input {
+                    CursorKind::IBeam
+                } else if self.hover_btn.is_some() {
+                    CursorKind::Hand
+                } else {
+                    CursorKind::Arrow
+                };
+                w.set_cursor(cur);
+                if dirty {
+                    w.invalidate();
+                }
+            }
+            UiEvent::MouseDown { button: MouseButton::Left, x, y, mods, clicks } => {
+                if self.input_rect().contains(x, y) {
+                    self.ax.focus = Some(K_INPUT);
+                    self.ax.ring = false;
+                    self.input.mouse_down(x, y, mods.shift, clicks >= 2);
+                    w.invalidate();
+                }
+            }
+            UiEvent::MouseUp { button: MouseButton::Left, x, y, .. } => {
+                if self.input.dragging() {
+                    self.input.mouse_up();
+                    w.invalidate();
+                    return;
+                }
+                if let Some((b, ..)) = self.buttons().into_iter().find(|(_, r, ..)| r.contains(x, y)) {
+                    self.ax.focus = Some(btn_key(b));
+                    self.ax.ring = false;
+                    self.run_action(w.handle.0, b);
+                    w.invalidate();
+                }
+            }
+            UiEvent::KeyDown { key: k, vk, mods, .. } => {
+                let ctrl = mods.primary();
+                let shift = mods.shift;
+                if vk == VK_TAB {
+                    self.ax.focus = self.ax.next(shift);
+                    self.ax.ring = true;
+                } else if k == Key::Escape {
+                    w.close();
+                    return;
+                } else if k == Key::Enter && ctrl {
+                    self.run_action(w.handle.0, QrBtn::Copy);
+                } else if self.input_focused() {
+                    let c = self.input.on_key(vk, ctrl, shift);
+                    if c.edited() {
+                        self.regenerate();
+                    }
+                } else if let Some(b) = self.ax.focus.and_then(btn_of) {
+                    if k == Key::Enter || k == Key::Space {
+                        self.run_action(w.handle.0, b);
+                    }
+                }
+                w.invalidate();
+            }
+            UiEvent::Char { ch, .. } => {
+                if self.input_focused() {
+                    let mut buf = [0u16; 2];
+                    let mut edited = false;
+                    let mut handled = false;
+                    for u in ch.encode_utf16(&mut buf) {
+                        let c = self.input.on_char(*u);
+                        edited |= c.edited();
+                        handled |= c.handled();
+                    }
+                    if edited {
+                        self.regenerate();
+                    }
+                    if handled {
+                        w.invalidate();
+                    }
+                }
+            }
+            UiEvent::Close => {
+                OPEN.with(|o| o.set(0));
+            }
+            _ => {}
         }
     }
 }

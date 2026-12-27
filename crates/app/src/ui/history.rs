@@ -8,9 +8,13 @@ use std::sync::mpsc::{self, Sender};
 use snapit_gfx::effects::rounded_rect;
 use snapit_gfx::tiny_skia::{FillRule, Pixmap, PixmapPaint, Stroke, Transform};
 use snapit_gfx::{text, Rect};
+#[cfg(windows)]
 use windows::core::HSTRING;
+#[cfg(windows)]
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+#[cfg(windows)]
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetClientRect, GetCursorPos, LoadCursorW,
     MessageBoxW, PostMessageW, SetCursor, SetForegroundWindow, ShowWindow, TrackPopupMenu,
@@ -21,16 +25,38 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_OVERLAPPEDWINDOW,
 };
 
-use super::a11y::{vk::*, Access, Action as AxAction, Node, Role};
+use super::a11y::{vk::*, Access, Node, Role};
+#[cfg(windows)]
+use super::a11y::Action as AxAction;
 use super::chrome::Chrome;
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use super::icons::Icon;
 use super::theme::{self, Theme};
 use super::widgets::{self, BtnStyle};
-use super::{backbuffer, Backbuffer, Handler, Win};
+#[cfg(windows)]
+use super::{backbuffer, Handler};
+use super::backbuffer::Backbuffer;
+use super::Win;
+#[cfg(target_os = "macos")]
+use super::event::{CursorKind, Key, MouseButton, UiEvent, WindowStyle};
+#[cfg(target_os = "macos")]
+use super::platform::mac::{self, MacHandler, WinHandle};
 use crate::app::{self, Command};
 use crate::history::{self as hist, Entry};
 
+#[cfg(windows)]
+type Owner = HWND;
+#[cfg(not(windows))]
+type Owner = isize;
+#[cfg(target_os = "macos")]
+const CMD_THUMB: u16 = 0xD101;
+#[cfg(target_os = "macos")]
+thread_local! {
+    static PENDING_THUMBS: std::cell::RefCell<Vec<Thumb>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(windows)]
 const WM_THUMB: u32 = WM_APP + 30;
 
 /// Accessibility / focus keys: the Open folder button, and capture `i` at `ENTRY_KEY + i`
@@ -81,11 +107,14 @@ struct History {
 pub fn open() {
     let existing = OPEN.with(|o| o.get());
     if existing != 0 {
+        #[cfg(windows)]
         unsafe {
             let h = HWND(existing as *mut _);
             let _ = ShowWindow(h, SW_SHOW);
             let _ = SetForegroundWindow(h);
         }
+        #[cfg(target_os = "macos")]
+        mac::show(WinHandle(existing), true);
         return;
     }
     let s = app::settings();
@@ -114,6 +143,7 @@ pub fn open() {
     let (work, sc) = m.map(|m| (m.work, m.scale())).unwrap_or((Rect::new(0, 0, 1280, 800), 1.0));
     let (w, h_) = (((980.0 * sc) as i32).min(work.w * 9 / 10), ((700.0 * sc) as i32).min(work.h * 9 / 10));
     let r = Rect::new(work.x + (work.w - w) / 2, work.y + (work.h - h_) / 2, w, h_);
+    #[cfg(windows)]
     match super::create("SnapItHistory", WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, "Snap It History", r, None, Box::new(h)) {
         Ok(hwnd) => {
             Chrome::init(hwnd);
@@ -122,9 +152,28 @@ pub fn open() {
         }
         Err(e) => crate::log(&format!("history: {e}")),
     }
+    #[cfg(target_os = "macos")]
+    {
+        let style = WindowStyle {
+            class: "SnapItHistory",
+            title: "Snap It History".into(),
+            rect: r,
+            resizable: true,
+            minimizable: true,
+            ..Default::default()
+        };
+        match mac::create_window(style, Box::new(h)) {
+            Ok(hw) => {
+                OPEN.with(|o| o.set(hw.0));
+                mac::show(hw, true);
+            }
+            Err(e) => crate::log(&format!("history: {e}")),
+        }
+    }
 }
 
-fn start_worker(hwnd: HWND) -> Sender<(u32, usize, PathBuf, u32, u32)> {
+#[cfg(windows)]
+fn start_worker(hwnd: Owner) -> Sender<(u32, usize, PathBuf, u32, u32)> {
     let (tx, rx) = mpsc::channel::<(u32, usize, PathBuf, u32, u32)>();
     let h = hwnd.0 as isize;
     std::thread::spawn(move || {
@@ -140,6 +189,24 @@ fn start_worker(hwnd: HWND) -> Sender<(u32, usize, PathBuf, u32, u32)> {
                     break; // window gone
                 }
             }
+        }
+    });
+    tx
+}
+
+#[cfg(target_os = "macos")]
+fn start_worker(hwnd: Owner) -> Sender<(u32, usize, PathBuf, u32, u32)> {
+    let (tx, rx) = mpsc::channel::<(u32, usize, PathBuf, u32, u32)>();
+    std::thread::spawn(move || {
+        for (gen, idx, path, tw, th) in rx {
+            let img = snapit_gfx::io::load(&path).ok().and_then(|p| {
+                let k = (tw as f32 / p.width() as f32).min(th as f32 / p.height() as f32).min(1.0);
+                snapit_gfx::effects::resize(&p, ((p.width() as f32 * k) as u32).max(1), ((p.height() as f32 * k) as u32).max(1))
+            });
+            mac::dispatch_to_main(move || {
+                PENDING_THUMBS.with(|q| q.borrow_mut().push(Thumb { gen, idx, img }));
+                mac::dispatch_event(WinHandle(hwnd), UiEvent::Command { id: CMD_THUMB });
+            });
         }
     });
     tx
@@ -181,7 +248,7 @@ impl History {
         (0..self.entries.len()).find(|&i| self.cell_rect(i).inflate(-(4.0 * self.scale) as i32).contains(x, y))
     }
 
-    fn request_visible(&mut self, hwnd: HWND) {
+    fn request_visible(&mut self, hwnd: Owner) {
         if self.jobs.is_none() {
             self.jobs = Some(start_worker(hwnd));
         }
@@ -201,7 +268,7 @@ impl History {
         }
     }
 
-    fn render(&mut self, hwnd: HWND) {
+    fn render(&mut self, hwnd: Owner) {
         Backbuffer::ensure(&mut self.bb, self.client.0.max(1) as u32, self.client.1.max(1) as u32);
         let Some(mut bb) = self.bb.take() else { return };
         {
@@ -219,7 +286,7 @@ impl History {
     /// The accessible tree: the Open folder button, then the captures as list items. Only
     /// captures near the visible area (and the selected one) are listed, so a long history
     /// stays fast; arrow keys scroll the rest into view.
-    fn build_nodes(&mut self, hwnd: HWND) {
+    fn build_nodes(&mut self, hwnd: Owner) {
         self.ax.begin();
         self.ax.push(Node::new(K_FOLDER, self.folder_btn, Role::Button, "Open screenshots folder"));
         let hh = self.header_h() as i32;
@@ -250,7 +317,7 @@ impl History {
     }
 
     /// Selects capture `i` with keyboard focus and scrolls it into view.
-    fn select(&mut self, hwnd: HWND, i: usize, ring: bool) {
+    fn select(&mut self, hwnd: Owner, i: usize, ring: bool) {
         if self.entries.is_empty() {
             return;
         }
@@ -270,7 +337,7 @@ impl History {
     }
 
     /// Arrow / paging keys in the grid. Returns `true` if used.
-    fn grid_key(&mut self, hwnd: HWND, vk: u32) -> bool {
+    fn grid_key(&mut self, hwnd: Owner, vk: u32) -> bool {
         let n = self.entries.len();
         if n == 0 {
             return false;
@@ -294,7 +361,7 @@ impl History {
         true
     }
 
-    fn draw(&mut self, pm: &mut snapit_gfx::tiny_skia::PixmapMut, hwnd: HWND) {
+    fn draw(&mut self, pm: &mut snapit_gfx::tiny_skia::PixmapMut, hwnd: Owner) {
         let t = self.theme;
         let s = self.scale;
         let id = Transform::identity();
@@ -404,7 +471,8 @@ impl History {
 
     /// Shows the right-click menu for capture `i` at `at` (screen coordinates), or at the
     /// mouse pointer.
-    fn context_menu(&mut self, hwnd: HWND, i: usize, at: Option<POINT>) {
+    #[cfg(windows)]
+    fn context_menu(&mut self, hwnd: Owner, i: usize, at: Option<POINT>) {
         const OPEN: usize = 1;
         const COPY: usize = 2;
         const PIN: usize = 3;
@@ -481,6 +549,7 @@ fn ellipsize(s: &str, size: f32, max_w: f32) -> String {
 
 impl History {
     /// Context menu for the selected capture, opened from the keyboard (at the capture).
+    #[cfg(windows)]
     fn keyboard_menu(&mut self, w: &mut Win) {
         let Some(i) = self.selected.filter(|&i| i < self.entries.len()) else { return };
         let r = self.cell_rect(i);
@@ -492,8 +561,55 @@ impl History {
         self.request_visible(w.hwnd);
         w.invalidate();
     }
+#[cfg(target_os = "macos")]
+    fn context_menu_mac(&mut self, hwnd: Owner, i: usize) {
+        const OPEN: usize = 1;
+        const COPY: usize = 2;
+        const PIN: usize = 3;
+        const FOLDER: usize = 4;
+        const PATH: usize = 5;
+        const FORGET: usize = 6;
+        const DELETE: usize = 7;
+        let id = mac::popup_menu(&[
+            (OPEN, "Open in editor"),
+            (COPY, "Copy image"),
+            (PIN, "Pin to screen"),
+            (FOLDER, "Show in Finder"),
+            (PATH, "Copy file path"),
+            (0, "---"),
+            (FORGET, "Remove from history"),
+            (DELETE, "Delete file…"),
+        ]);
+        let path = self.entries[i].path.clone();
+        match id {
+            OPEN => self.open_entry(i),
+            COPY | PIN => match snapit_gfx::io::load(&path) {
+                Ok(img) if id == COPY => {
+                    let _ = crate::clipboard::set_image(&img);
+                }
+                Ok(img) => app::post(Command::Pin { image: img, at: None }),
+                Err(e) => app::post(Command::Notify { title: "Could not open".into(), body: e }),
+            },
+            FOLDER => crate::shell::show_in_folder(&path),
+            PATH => {
+                let _ = crate::clipboard::set_text(&path.to_string_lossy());
+            }
+            FORGET => self.remove(i),
+            DELETE => {
+                let msg = format!("Delete this file permanently?\n\n{}", path.display());
+                if super::dialogs::confirm(&msg) {
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => self.remove(i),
+                        Err(e) => super::dialogs::info(Some(hwnd), "Snap It", &format!("Could not delete the file.\n{e}")),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
+#[cfg(windows)]
 impl Handler for History {
     fn snapshot(&self) -> Option<Pixmap> {
         self.bb.as_ref()?.to_pixmap()
@@ -692,6 +808,150 @@ impl Handler for History {
                 None
             }
             _ => None,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl MacHandler for History {
+    fn snapshot(&self) -> Option<Pixmap> {
+        self.bb.as_ref()?.to_pixmap()
+    }
+
+    fn event(&mut self, w: &mut Win, ev: UiEvent) {
+        match ev {
+            UiEvent::Create | UiEvent::Show | UiEvent::Resize { .. } => {
+                self.client = w.client_size();
+                self.scale = w.dpi_scale();
+                self.scroll = self.scroll.clamp(0.0, self.max_scroll());
+                self.request_visible(w.handle.0);
+                self.render(w.handle.0);
+                if let Some(bb) = self.bb.as_ref() {
+                    w.present(bb);
+                }
+            }
+            UiEvent::Paint => {
+                self.render(w.handle.0);
+                if let Some(bb) = self.bb.as_ref() {
+                    w.present(bb);
+                }
+            }
+            UiEvent::ThemeChanged => {
+                self.theme = theme::current();
+                w.invalidate();
+            }
+            UiEvent::MouseLeave => {
+                self.hover_folder = false;
+                self.hover = None;
+                w.invalidate();
+            }
+            UiEvent::MouseMove { x, y, .. } => {
+                let hf = self.folder_btn.contains(x, y);
+                let h = self.index_at(x, y);
+                w.set_cursor(if hf || h.is_some() { CursorKind::Hand } else { CursorKind::Arrow });
+                if hf != self.hover_folder || h != self.hover {
+                    self.hover_folder = hf;
+                    self.hover = h;
+                    w.invalidate();
+                }
+            }
+            UiEvent::MouseDown { button: MouseButton::Left, x, y, clicks, .. } => {
+                if clicks >= 2 {
+                    if let Some(i) = self.index_at(x, y) {
+                        self.open_entry(i);
+                    }
+                    return;
+                }
+                self.folder_pressed = self.folder_btn.contains(x, y);
+                if self.folder_pressed {
+                    self.ax.set_focus(Some(K_FOLDER));
+                }
+                if (y as f32) >= self.header_h() {
+                    self.selected = self.index_at(x, y);
+                    self.ax.set_focus(self.selected.map(entry_key));
+                    w.invalidate();
+                }
+            }
+            UiEvent::MouseUp { button: MouseButton::Left, x, y, .. } => {
+                let pressed = std::mem::take(&mut self.folder_pressed);
+                if pressed && self.folder_btn.contains(x, y) {
+                    crate::shell::open_folder(&app::settings().save_dir());
+                }
+            }
+            UiEvent::MouseDown { button: MouseButton::Right, x, y, .. } => {
+                if let Some(i) = self.index_at(x, y) {
+                    self.selected = Some(i);
+                    self.ax.set_focus(Some(entry_key(i)));
+                    w.invalidate();
+                    self.context_menu_mac(w.handle.0, i);
+                    self.request_visible(w.handle.0);
+                    w.invalidate();
+                }
+            }
+            UiEvent::Wheel { delta, .. } => {
+                let next = (self.scroll - delta as f32 * 0.6 * self.scale).clamp(0.0, self.max_scroll());
+                if (next - self.scroll).abs() > 0.5 {
+                    self.scroll = next;
+                    self.request_visible(w.handle.0);
+                    w.invalidate();
+                }
+            }
+            UiEvent::KeyDown { key: k, vk, mods, .. } => {
+                let on_folder = self.ax.focus == Some(K_FOLDER);
+                match k {
+                    Key::Tab => {
+                        self.ax.focus = self.ax.next(mods.shift);
+                        self.ax.ring = true;
+                        if let Some(i) = self.ax.focus.and_then(entry_of) {
+                            self.select(w.handle.0, i, true);
+                        }
+                    }
+                    Key::Escape => {
+                        w.close();
+                        return;
+                    }
+                    Key::Enter | Key::Space if on_folder => {
+                        crate::shell::open_folder(&app::settings().save_dir());
+                    }
+                    Key::Enter => {
+                        if let Some(i) = self.selected {
+                            self.open_entry(i);
+                        }
+                    }
+                    Key::Delete | Key::Backspace => {
+                        if let Some(i) = self.selected {
+                            self.remove(i);
+                            if !self.entries.is_empty() {
+                                self.select(w.handle.0, i, true);
+                            }
+                            self.request_visible(w.handle.0);
+                        }
+                    }
+                    _ if !on_folder => {
+                        self.grid_key(w.handle.0, vk);
+                    }
+                    _ => {}
+                }
+                w.invalidate();
+            }
+            UiEvent::Command { id: CMD_THUMB } => {
+                let thumbs: Vec<Thumb> = PENDING_THUMBS.with(|q| q.borrow_mut().drain(..).collect());
+                let mut changed = false;
+                for th in thumbs {
+                    if th.gen == self.gen {
+                        self.thumbs.insert(th.idx, th.img);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    w.invalidate();
+                }
+            }
+            UiEvent::Close => {
+                self.jobs = None;
+                OPEN.with(|o| o.set(0));
+            }
+            _ => {}
         }
     }
 }

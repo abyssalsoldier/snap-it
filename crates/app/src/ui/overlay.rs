@@ -15,12 +15,16 @@ use std::rc::Rc;
 
 use snapit_annotate::{self as ann, History, Item, Shape, Sticker, Style, Tool};
 use snapit_capture as cap;
+#[cfg(windows)]
 use snapit_capture::uia::{Fetch, Fetcher};
 use snapit_gfx::effects::rounded_rect;
 use snapit_gfx::tiny_skia::{FillRule, FilterQuality, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Stroke, StrokeDash, Transform};
 use snapit_gfx::{blit_rect, crop, edges, pixel_at, text, PointF, Rect, Rgba};
+#[cfg(windows)]
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+#[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus};
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, SetCursor, HTCLIENT, IDC_ARROW, IDC_CROSS,
     IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
@@ -33,7 +37,14 @@ use super::text_caret::{TextCaret, TextUndo, Typed};
 use super::theme::{self, Theme};
 use super::tool_options::{options_for, ColorHit, ColorPopup, Opt, OptHit, OptionsBar, Values};
 use super::toolbar::{self, StickerPopup, Toolbar};
-use super::{backbuffer, icons::Icon, Backbuffer, Handler, Win};
+#[cfg(windows)]
+use super::{backbuffer, Handler};
+use super::backbuffer::Backbuffer;
+use super::{icons::Icon, Win};
+#[cfg(target_os = "macos")]
+use super::event::{CursorKind, MouseButton, UiEvent, WindowStyle};
+#[cfg(target_os = "macos")]
+use super::platform::mac::{self, MacHandler};
 use crate::actions::Action;
 use crate::app::{self, Capture, Command, Finish};
 use crate::settings::{Settings, ToolOptions};
@@ -145,6 +156,7 @@ struct Overlay {
     /// (a fast mouse sends hundreds per second and would hold off painting).
     hover_stale: bool,
     /// UI Automation element fetcher (started on the first message, once the window exists).
+    #[cfg(windows)]
     uia: Option<Fetcher>,
     drag: Drag,
     items: Vec<Item>,
@@ -203,8 +215,17 @@ pub fn guard_next_open(until: u64) {
     NEXT_CLICK_GUARD.with(|g| g.set(until));
 }
 
+#[cfg(windows)]
 fn now_ms() -> u64 {
     unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
+}
+
+#[cfg(not(windows))]
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Self-test: the next overlay uses this image instead of capturing the screen.
@@ -281,6 +302,7 @@ pub fn open(mode: Mode) {
         hover_outer: false,
         hover_win: None,
         hover_stale: false,
+        #[cfg(windows)]
         uia: None,
         drag: Drag::None,
         items: Vec::new(),
@@ -310,28 +332,60 @@ pub fn open(mode: Mode) {
         click_guard_until: NEXT_CLICK_GUARD.with(|g| g.replace(0)),
         swallow_up: false,
     };
-    let created = super::create("SnapItOverlay", WS_EX_TOPMOST | WS_EX_TOOLWINDOW, WS_POPUP, "Snap It", vs, None, Box::new(ov));
-    match created {
-        Ok(hwnd) => {
-            app::with(|st| st.overlay_open = true);
-            super::show(hwnd, true);
-            if !super::headless() {
-                unsafe {
-                    let _ = SetFocus(Some(hwnd));
+    #[cfg(windows)]
+    {
+        let created = super::create("SnapItOverlay", WS_EX_TOPMOST | WS_EX_TOOLWINDOW, WS_POPUP, "Snap It", vs, None, Box::new(ov));
+        match created {
+            Ok(hwnd) => {
+                app::with(|st| st.overlay_open = true);
+                super::show(hwnd, true);
+                if !super::headless() {
+                    unsafe {
+                        let _ = SetFocus(Some(hwnd));
+                    }
                 }
+                crate::log(&format!("overlay: shown in {} ms", now_ms() - t0));
             }
-            crate::log(&format!("overlay: shown in {} ms", now_ms() - t0));
+            Err(e) => crate::log(&format!("overlay: {e}")),
         }
-        Err(e) => crate::log(&format!("overlay: {e}")),
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let style = WindowStyle {
+            class: "SnapItOverlay",
+            title: "Snap It".into(),
+            rect: vs,
+            borderless: true,
+            overlay: true,
+            topmost: true,
+            resizable: false,
+            minimizable: false,
+            ..Default::default()
+        };
+        match mac::create_window(style, Box::new(ov)) {
+            Ok(h) => {
+                app::with(|st| st.overlay_open = true);
+                mac::show(h, true);
+                crate::log(&format!("overlay: shown in {} ms", now_ms() - t0));
+            }
+            Err(e) => crate::log(&format!("overlay: {e}")),
+        }
     }
 }
 
+#[cfg(windows)]
 fn cursor_client(vs: Rect) -> (i32, i32) {
     let mut p = Default::default();
     unsafe {
         let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p);
     }
     (p.x - vs.x, p.y - vs.y)
+}
+
+#[cfg(not(windows))]
+fn cursor_client(vs: Rect) -> (i32, i32) {
+    let (px, py) = crate::commands::cursor();
+    (px - vs.x, py - vs.y)
 }
 
 fn dimmed(src: &Pixmap, amount: u8) -> Pixmap {
@@ -346,8 +400,10 @@ fn dimmed(src: &Pixmap, amount: u8) -> Pixmap {
 }
 
 /// Self-test: recompose the whole frame from scratch.
+#[cfg(windows)]
 pub const WM_OVERLAY_TEST_FULL: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 92;
 /// Posted by the UIA worker when a window's elements are ready (wparam = window handle).
+#[cfg(windows)]
 const WM_OVERLAY_UIA: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 93;
 const HANDLE: f32 = 9.0;
 const MAG_CELLS: i32 = 17;
@@ -432,8 +488,13 @@ impl Overlay {
         self.settings.region.detect_controls && self.mode != Mode::Window
     }
 
+    #[cfg(windows)]
     fn wants_uia(&self) -> bool {
         self.mode.detects_windows() && self.snaps_controls() && self.settings.region.uia_controls && !self.wins.is_empty()
+    }
+    #[cfg(not(windows))]
+    fn wants_uia(&self) -> bool {
+        false
     }
 
     /// Snap targets under (x, y), innermost first, ending with the window (or
@@ -459,10 +520,14 @@ impl Overlay {
         };
         // (rect, fine)
         let mut out: Vec<(Rect, bool)> = Vec::new();
+        #[cfg(windows)]
         let mut whole = super::ctrl() || (!w.client.is_empty() && !w.client.contains(x, y));
+        #[cfg(not(windows))]
+        let whole = super::ctrl() || (!w.client.is_empty() && !w.client.contains(x, y));
         if self.snaps_controls() {
             // A "control" that is (nearly) the whole window adds nothing.
             let part = |r: &Rect| r.contains(x, y) && r.area() * 100 < w.rect.area() * 95;
+            #[cfg(windows)]
             if let Some(Fetch::Ready(els)) = self.uia.as_ref().map(|f| f.get(w.hwnd)) {
                 for e in els.iter() {
                     let r = e.rect.offset(-self.origin.0, -self.origin.1);
@@ -734,10 +799,14 @@ impl Overlay {
     fn on_color(&mut self, w: &mut Win, o: Opt, h: ColorHit) {
         self.popup = Popup::None;
         let mut v = self.values();
+        #[cfg(windows)]
+        let owner = w.hwnd;
+        #[cfg(not(windows))]
+        let owner = w.handle.0;
         let c = match h {
             ColorHit::Color(c) => Some(c),
             ColorHit::None => None,
-            ColorHit::Custom => match super::dialogs::choose_color(w.hwnd, v.swatch(o).unwrap_or(Rgba::WHITE)) {
+            ColorHit::Custom => match super::dialogs::choose_color(owner, v.swatch(o).unwrap_or(Rgba::WHITE)) {
                 Some(c) => Some(c),
                 None => return,
             },
@@ -1108,6 +1177,7 @@ impl Overlay {
                 return self.on_button(w, b);
             }
             if self.bar.drag_area(x, y) {
+                #[cfg(windows)]
                 unsafe {
                     SetCapture(w.hwnd);
                 }
@@ -1115,6 +1185,7 @@ impl Overlay {
                 return;
             }
         }
+        #[cfg(windows)]
         unsafe {
             SetCapture(w.hwnd);
         }
@@ -1276,6 +1347,7 @@ impl Overlay {
 
     fn mouse_up(&mut self, w: &mut Win, x: i32, y: i32) {
         self.refresh_hover();
+        #[cfg(windows)]
         unsafe {
             let _ = ReleaseCapture();
         }
@@ -1350,12 +1422,15 @@ impl Overlay {
         match self.wins.iter().find(|w| w.rect.contains(x, y)) {
             Some(w) => {
                 let _ = writeln!(r, "window {:?} hwnd {:#x}\n  rect {:?}\n  client {:?}\n  {} child windows", w.title, w.hwnd, w.rect, w.client, w.children.len());
+                #[cfg(windows)]
                 let uia = match self.uia.as_ref().map(|f| f.get(w.hwnd)) {
                     None => "off".to_string(),
                     Some(Fetch::Pending) => "pending".to_string(),
                     Some(Fetch::Failed) => "failed".to_string(),
                     Some(Fetch::Ready(els)) => format!("{} elements", els.len()),
                 };
+                #[cfg(not(windows))]
+                let uia = "ax".to_string();
                 let _ = writeln!(r, "  UI Automation: {uia}");
                 let _ = writeln!(r, "  edge boxes (fine = not default) {:?}", edges::boxes_at(&self.shot, x, y, w.rect));
             }
@@ -1533,6 +1608,7 @@ impl Overlay {
         }
     }
 
+    #[cfg(windows)]
     fn cursor_shape(&self) -> windows::core::PCWSTR {
         let (x, y) = self.cursor;
         if self.annotating {
@@ -1711,9 +1787,14 @@ impl Overlay {
         }
         let full = self.full();
         for r in dirty.into_iter().filter_map(|r| r.intersect(full)) {
+            #[cfg(windows)]
             super::invalidate(w.hwnd, Some(r));
+            #[cfg(not(windows))]
+            let _ = w;
             self.pending.push(r);
         }
+        #[cfg(target_os = "macos")]
+        w.invalidate();
     }
 
     /// Restores every pending area from the dimmed / bright images, then draws the chrome once.
@@ -2019,6 +2100,7 @@ fn draw_caret(pm: &mut PixmapMut, it: &Item, caret: TextCaret, accent: Rgba, s: 
     }
 }
 
+#[cfg(windows)]
 impl Handler for Overlay {
     fn snapshot(&self) -> Option<Pixmap> {
         self.bb.as_ref()?.to_pixmap()
@@ -2183,6 +2265,156 @@ impl Handler for Overlay {
                 None
             }
             _ => None,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Overlay {
+    fn cursor_kind(&self) -> CursorKind {
+        let (x, y) = self.cursor;
+        if self.annotating {
+            let over = |r: Option<Rect>| r.is_some_and(|r| r.contains(x, y));
+            if matches!(self.drag, Drag::MoveBar { .. }) || (self.popup_rect().is_none_or(|p| !p.contains(x, y)) && self.bar.drag_area(x, y)) {
+                return CursorKind::SizeAll;
+            }
+            if self.bar.rect().contains(x, y) || over(self.popup_rect()) || over(self.options_panel()) {
+                return CursorKind::Arrow;
+            }
+            if let Some(h) = self.handle_at(x, y) {
+                return match h {
+                    0 | 4 => CursorKind::SizeNWSE,
+                    2 | 6 => CursorKind::SizeNESW,
+                    1 | 5 => CursorKind::SizeNS,
+                    _ => CursorKind::SizeWE,
+                };
+            }
+            if self.tool == Tool::Pointer {
+                let p = self.doc_point(x, y);
+                if ann::hit_test(&self.items, p).is_some() || self.sel.is_some_and(|s| s.contains(x, y)) {
+                    return CursorKind::SizeAll;
+                }
+            }
+            if self.tool == Tool::Text {
+                return CursorKind::IBeam;
+            }
+        }
+        CursorKind::Cross
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl MacHandler for Overlay {
+    fn snapshot(&self) -> Option<Pixmap> {
+        self.bb.as_ref()?.to_pixmap()
+    }
+
+    fn event(&mut self, w: &mut Win, ev: UiEvent) {
+        match ev {
+            UiEvent::Create | UiEvent::Show | UiEvent::Paint => {
+                if self.hover_stale {
+                    self.refresh_hover();
+                    self.redraw(w);
+                }
+                if self.first_paint {
+                    self.first_paint = false;
+                    self.scale = w.dpi_scale();
+                    self.prev_elems = self.elements();
+                    self.prev_frame = self.frame_rect();
+                    self.pending = vec![self.full()];
+                }
+                self.compose_pending();
+                if let Some(bb) = self.bb.as_ref() {
+                    w.present(bb);
+                }
+            }
+            UiEvent::ThemeChanged => {
+                self.theme = super::theme::current();
+                self.pending = vec![self.full()];
+                w.invalidate();
+            }
+            UiEvent::MouseMove { x, y, .. } => {
+                self.mouse_move(x, y);
+                w.set_cursor(self.cursor_kind());
+                self.redraw(w);
+            }
+            UiEvent::MouseDown { button: MouseButton::Left, x, y, clicks, .. } => {
+                if self.click_guard_until != 0 && now_ms() < self.click_guard_until {
+                    self.swallow_up = true;
+                    return;
+                }
+                if clicks >= 2 {
+                    let inside = self.sel.is_some_and(|s| s.contains(x, y));
+                    let pointer = self.annotating && self.tool == Tool::Pointer && inside;
+                    if self.annotating && self.popup_rect().is_none() && self.bar.drag_area(x, y) {
+                        self.bar_moved = false;
+                        self.place_toolbar();
+                    } else if self.annotating && self.click_in_edit(self.doc_point(x, y), true) {
+                        // selected a word in text being typed
+                    } else if pointer && self.edit_text_at(x, y) {
+                        // opened text editor on existing item
+                    } else {
+                        self.mouse_down(w, x, y);
+                    }
+                } else {
+                    self.mouse_down(w, x, y);
+                }
+                w.set_cursor(self.cursor_kind());
+                self.redraw(w);
+            }
+            UiEvent::MouseUp { button: MouseButton::Left, x, y, .. } => {
+                if std::mem::take(&mut self.swallow_up) {
+                    return;
+                }
+                self.mouse_up(w, x, y);
+                w.set_cursor(self.cursor_kind());
+                self.redraw(w);
+            }
+            UiEvent::MouseDown { button: MouseButton::Right, .. } => {
+                if !matches!(self.drag, Drag::None) {
+                    if let Drag::Draw { before, .. } = std::mem::replace(&mut self.drag, Drag::None) {
+                        self.items = before;
+                        self.comp_dirty = true;
+                    }
+                } else if self.editing.is_some() {
+                    self.commit_text();
+                } else if self.annotating || self.sel.is_some() {
+                    self.annotating = false;
+                    self.sel = None;
+                    self.items.clear();
+                    self.comp_dirty = true;
+                    self.selected = None;
+                    self.popup = Popup::None;
+                    let (x, y) = self.cursor;
+                    self.update_hover(x, y);
+                } else {
+                    w.close();
+                }
+                self.redraw(w);
+            }
+            UiEvent::Wheel { delta, .. } => {
+                self.wheel(delta.clamp(i16::MIN as i32, i16::MAX as i32) as i16);
+                self.redraw(w);
+            }
+            UiEvent::KeyDown { vk, .. } => {
+                self.key_down(w, vk as u16);
+                self.redraw(w);
+            }
+            UiEvent::KeyUp { vk, .. } => {
+                if vk == 0x11 && self.choosing() {
+                    let (x, y) = self.cursor;
+                    self.update_hover(x, y);
+                    self.redraw(w);
+                }
+            }
+            UiEvent::Char { ch, .. } => {
+                self.char_input(ch as u32);
+                self.redraw(w);
+            }
+            UiEvent::Close => {
+                app::post(Command::OverlayClosed);
+            }
+            _ => {}
         }
     }
 }

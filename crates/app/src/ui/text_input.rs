@@ -11,7 +11,9 @@
 use snapit_gfx::effects::rounded_rect;
 use snapit_gfx::tiny_skia::{FillRule, Pixmap, PixmapMut, PixmapPaint, Stroke, Transform};
 use snapit_gfx::{text, Rect, Rgba};
+#[cfg(windows)]
 use windows::Win32::Foundation::{HWND, POINT, RECT};
+#[cfg(windows)]
 use windows::Win32::UI::Input::Ime::{
     ImmGetContext, ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow, CANDIDATEFORM, CFS_CANDIDATEPOS,
     CFS_POINT, COMPOSITIONFORM,
@@ -768,6 +770,7 @@ impl TextInput {
 /// Moves the IME composition and candidate windows to the caret (`(x, y, height)` in
 /// client coordinates, from [`TextInput::caret_point`]). Call on `WM_IME_STARTCOMPOSITION`
 /// and `WM_IME_COMPOSITION`, then let `DefWindowProc` handle the message.
+#[cfg(windows)]
 pub fn place_ime(hwnd: HWND, caret: (i32, i32, i32)) {
     let (x, y, h) = caret;
     unsafe {
