@@ -1633,6 +1633,7 @@ impl Editor {
             _ => false,
         };
         self.palette.draw(pm, t, active, None);
+        self.top.defer_tip = true;
         self.top.draw(pm, t, active, None);
         let bar = self.options_bar();
         if self.opts_row2 {
@@ -1670,6 +1671,8 @@ impl Editor {
             Popup::Stickers => self.sticker_popup().draw(pm, t, Some(self.sticker)),
             Popup::None => {}
         }
+        // Paint the top toolbar tooltip last so it floats cleanly above the options strip.
+        self.top.draw_hover_tip(pm, t);
     }
 }
 
