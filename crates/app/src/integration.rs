@@ -1,37 +1,50 @@
-//! Opt-in Windows integration. Everything here is off by default.
+//! Opt-in OS integration. Everything here is off by default.
 //!
-//! - **Start with Windows:** a shortcut in the user's Startup folder. No `Run`
-//!   registry key, no scheduled task, no service.
-//! - **Explorer context menu:** "Edit with Snap It" / "Pin with Snap It" verbs for
-//!   image files, under HKCU only (no admin, removable with one click).
-//! - **Update check:** one HTTPS GET to the GitHub releases API through WinHTTP
-//!   (system proxy and certificate store). A newer release shows a prompt whose
-//!   Download button opens the matching installer in the browser; Snap It itself
-//!   never downloads or runs anything. The user agent is a generic product string
-//!   with no personal data.
+//! - **Start at login:**
+//!   - Windows: a shortcut in the user's Startup folder (no `Run` key, no task, no service).
+//!   - macOS: a per-user LaunchAgent plist at `~/Library/LaunchAgents/com.jrankintech.snapit.plist`
+//!     (no admin rights, cleanly removable).
+//! - **Explorer context menu (Windows):** HKCU verbs for image files (no-op on macOS).
+//! - **Update check:** one HTTPS GET to the GitHub releases API (WinHTTP on Windows,
+//!   `/usr/bin/curl` using system proxy/Keychain on macOS). A newer release shows a prompt
+//!   whose Download button opens the matching installer in the browser.
 
+#[cfg(windows)]
 use std::path::PathBuf;
 
+#[cfg(windows)]
 use windows::core::{w, Interface, HSTRING, PCWSTR};
+#[cfg(windows)]
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+#[cfg(windows)]
 use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER};
+#[cfg(windows)]
 use windows::Win32::System::Registry::{
-    RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-    KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD,
+    RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_BINARY,
+    RRF_RT_REG_DWORD,
 };
+#[cfg(windows)]
 use windows::Win32::UI::Shell::{IShellLinkW, SHGetKnownFolderPath, ShellLink, FOLDERID_Startup, KF_FLAG_DEFAULT};
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::app::{self, Command};
 
+#[cfg(windows)]
 pub const WM_UPDATE_RESULT: u32 = WM_APP + 3;
 /// The update prompt's "don't remind me" choice (lparam: Box<String> tag).
+#[cfg(windows)]
 pub const WM_UPDATE_SKIP: u32 = WM_APP + 8;
 
+#[cfg(windows)]
 fn exe() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("snapit.exe"))
 }
 
+// ---------------- Windows startup & registry ----------------
+
+#[cfg(windows)]
 fn startup_link() -> Option<PathBuf> {
     unsafe {
         let p = SHGetKnownFolderPath(&FOLDERID_Startup, KF_FLAG_DEFAULT, None).ok()?;
@@ -41,13 +54,12 @@ fn startup_link() -> Option<PathBuf> {
     }
 }
 
-/// Where Windows records Settings > Apps > Startup / Task Manager on-off switches for
-/// Startup-folder shortcuts: a REG_BINARY value named after the shortcut file, whose first
-/// byte is even (02) when enabled and odd (03) when the user switched it off. The shortcut
-/// stays in place either way.
+#[cfg(windows)]
 const STARTUP_APPROVED_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder";
+#[cfg(windows)]
 const STARTUP_LINK_NAME: &str = "Snap It.lnk";
 
+#[cfg(windows)]
 fn startup_disabled_by_windows() -> bool {
     let mut buf = [0u8; 16];
     let mut size = buf.len() as u32;
@@ -65,13 +77,14 @@ fn startup_disabled_by_windows() -> bool {
     r.is_ok() && size > 0 && buf[0] & 1 == 1
 }
 
-/// Forgets Windows' on/off record for the shortcut, so a shortcut made here is enabled.
+#[cfg(windows)]
 fn clear_startup_approved() {
     unsafe {
         let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(STARTUP_APPROVED_KEY), &HSTRING::from(STARTUP_LINK_NAME));
     }
 }
 
+#[cfg(windows)]
 pub fn set_start_with_windows(on: bool) -> Result<(), String> {
     let link = startup_link().ok_or("Startup folder not found")?;
     clear_startup_approved();
@@ -89,24 +102,18 @@ pub fn set_start_with_windows(on: bool) -> Result<(), String> {
             let _ = sl.SetWorkingDirectory(&HSTRING::from(dir.as_os_str()));
         }
         let _ = sl.SetDescription(w!("Snap It screenshot tool"));
-        // Started at sign-in: stay in the tray instead of opening Settings.
         let _ = sl.SetArguments(&HSTRING::from(crate::BACKGROUND_ARG));
         let pf: IPersistFile = sl.cast().map_err(|e| e.to_string())?;
         pf.Save(&HSTRING::from(link.as_os_str()), true).map_err(|e| e.to_string())
     }
 }
 
-/// Whether Snap It will actually start at sign-in: the shortcut exists (made here or by the
-/// installer) and has not been switched off in Task Manager / Settings > Apps > Startup.
-/// This, not the saved setting, is what the toggles show.
+#[cfg(windows)]
 pub fn start_with_windows_enabled() -> bool {
     startup_link().is_some_and(|l| l.exists()) && !startup_disabled_by_windows()
 }
 
-/// One-time migration: a Startup shortcut made before 0.3.2 has no `--background`, so
-/// sign-in would open Settings. Rewritten only if it lacks the flag and points at this
-/// exe, so the Startup folder is not written on every launch (a persistence-style write
-/// EDR tools watch for).
+#[cfg(windows)]
 pub fn upgrade_startup_link() {
     let Some(link) = startup_link().filter(|l| l.exists()) else { return };
     let current = unsafe {
@@ -131,8 +138,10 @@ pub fn upgrade_startup_link() {
     }
 }
 
+#[cfg(windows)]
 const VERBS_ROOT: &str = "Software\\Classes\\SystemFileAssociations\\image\\shell";
 
+#[cfg(windows)]
 fn set_string(key: HKEY, name: Option<&str>, value: &str) -> Result<(), String> {
     let data: Vec<u16> = value.encode_utf16().chain([0]).collect();
     let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2) };
@@ -141,18 +150,19 @@ fn set_string(key: HKEY, name: Option<&str>, value: &str) -> Result<(), String> 
     r.ok().map_err(|e| e.to_string())
 }
 
+#[cfg(windows)]
 fn create_key(path: &str) -> Result<HKEY, String> {
     let mut key = HKEY::default();
     let r = unsafe { RegCreateKeyExW(HKEY_CURRENT_USER, &HSTRING::from(path), None, PCWSTR::null(), REG_OPTION_NON_VOLATILE, KEY_WRITE, None, &mut key, None) };
     r.ok().map(|_| key).map_err(|e| e.to_string())
 }
 
+#[cfg(windows)]
 const KEYBOARD_KEY: &str = "Control Panel\\Keyboard";
+#[cfg(windows)]
 const PRTSC_SNIPPING: &str = "PrintScreenKeyForSnippingEnabled";
 
-/// Windows' own "Use the Print Screen key to open screen capture" setting (Settings >
-/// Accessibility > Keyboard): `Some(true)` on, `Some(false)` off, `None` when the user has
-/// never changed it (the default then depends on the Windows build).
+#[cfg(windows)]
 pub fn print_screen_opens_snipping() -> Option<bool> {
     let mut v: u32 = 0;
     let mut len = std::mem::size_of::<u32>() as u32;
@@ -170,8 +180,7 @@ pub fn print_screen_opens_snipping() -> Option<bool> {
     r.is_ok().then_some(v != 0)
 }
 
-/// Turns Windows' Print Screen → screen capture setting on or off, for this user only.
-/// Only called when the user opts in during setup; Snap It never changes it on its own.
+#[cfg(windows)]
 pub fn set_print_screen_opens_snipping(on: bool) -> Result<(), String> {
     let k = create_key(KEYBOARD_KEY)?;
     let v: u32 = on as u32;
@@ -182,6 +191,7 @@ pub fn set_print_screen_opens_snipping(on: bool) -> Result<(), String> {
     r.ok().map_err(|e| e.to_string())
 }
 
+#[cfg(windows)]
 pub fn set_context_menu(on: bool) -> Result<(), String> {
     let verbs = [("SnapIt.Edit", "Edit with Snap It", "--edit"), ("SnapIt.Pin", "Pin with Snap It", "--pin")];
     for (verb, label, flag) in verbs {
@@ -208,6 +218,111 @@ pub fn set_context_menu(on: bool) -> Result<(), String> {
     Ok(())
 }
 
+// ---------------- macOS LaunchAgent ----------------
+
+#[cfg(target_os = "macos")]
+const LAUNCH_AGENT_LABEL: &str = "com.jrankintech.snapit";
+
+#[cfg(target_os = "macos")]
+fn launch_agent_path() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(
+        std::path::PathBuf::from(home)
+            .join("Library")
+            .join("LaunchAgents")
+            .join(format!("{LAUNCH_AGENT_LABEL}.plist")),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+#[cfg(target_os = "macos")]
+fn render_launch_agent_plist(exe_path: &str) -> String {
+    let escaped_exe = xml_escape(exe_path);
+    let escaped_arg = xml_escape(crate::BACKGROUND_ARG);
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{LAUNCH_AGENT_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{escaped_exe}</string>
+        <string>{escaped_arg}</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+#[cfg(target_os = "macos")]
+pub fn set_start_with_windows(on: bool) -> Result<(), String> {
+    let plist = launch_agent_path().ok_or("HOME directory not set")?;
+    if !on {
+        if plist.exists() {
+            std::fs::remove_file(&plist).map_err(|e| e.to_string())?;
+        }
+        return Ok(());
+    }
+    if let Some(dir) = plist.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let content = render_launch_agent_plist(&exe.to_string_lossy());
+    let tmp = plist.with_extension("plist.tmp");
+    std::fs::write(&tmp, content).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &plist).map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "macos")]
+pub fn start_with_windows_enabled() -> bool {
+    launch_agent_path().is_some_and(|p| p.exists())
+}
+
+#[cfg(target_os = "macos")]
+pub fn upgrade_startup_link() {
+    let Some(plist) = launch_agent_path().filter(|p| p.exists()) else { return };
+    let Ok(existing) = std::fs::read_to_string(&plist) else { return };
+    let Ok(exe) = std::env::current_exe() else { return };
+    let exe_str = exe.to_string_lossy();
+    if existing.contains(&*exe_str) && !existing.contains(crate::BACKGROUND_ARG) {
+        if let Err(e) = set_start_with_windows(true) {
+            crate::log(&format!("launch agent update: {e}"));
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+pub fn print_screen_opens_snipping() -> Option<bool> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+pub fn set_print_screen_opens_snipping(_on: bool) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub fn set_context_menu(_on: bool) -> Result<(), String> {
+    Ok(())
+}
+
 // ---------------- update check ----------------
 
 pub struct UpdateResult {
@@ -231,6 +346,7 @@ fn valid_repo(repo: &str) -> bool {
     ok(parts.next()) && ok(parts.next()) && parts.next().is_none()
 }
 
+#[cfg(windows)]
 fn https_get(host: &str, path: &str) -> Result<Vec<u8>, String> {
     use windows::Win32::Networking::WinHttp::*;
     unsafe {
@@ -286,6 +402,34 @@ fn https_get(host: &str, path: &str) -> Result<Vec<u8>, String> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn https_get(host: &str, path: &str) -> Result<Vec<u8>, String> {
+    if host != "api.github.com" || !path.starts_with('/') {
+        return Err("disallowed update host or path".into());
+    }
+    let url = format!("https://{host}{path}");
+    let agent = format!("SnapIt-UpdateCheck/{}", env!("CARGO_PKG_VERSION"));
+    let output = std::process::Command::new("/usr/bin/curl")
+        .args([
+            "-sfL",
+            "--max-time",
+            "15",
+            "--max-filesize",
+            "4194304",
+            "-A",
+            &agent,
+            "-H",
+            "Accept: application/vnd.github+json",
+            &url,
+        ])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(format!("GitHub update check failed ({})", output.status));
+    }
+    Ok(output.stdout)
+}
+
 /// A newer release than the running version.
 #[derive(Clone, Debug)]
 pub struct Release {
@@ -327,13 +471,14 @@ fn check(repo: &str) -> Result<Option<Release>, String> {
 /// How this copy was installed, which decides the matching download.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstallKind {
-    /// Setup .exe (Inno Setup): its uninstaller sits next to snapit.exe.
+    /// Setup .exe (Inno Setup) on Windows, or `.dmg`/app bundle on macOS.
     Setup,
     /// MSI: the package records its folder under HKCU\Software\SnapIt\Installer.
     Msi,
     Portable,
 }
 
+#[cfg(windows)]
 pub fn install_kind() -> InstallKind {
     if crate::paths::portable() {
         return InstallKind::Portable;
@@ -345,11 +490,20 @@ pub fn install_kind() -> InstallKind {
     let norm = |p: &str| p.trim_end_matches(['\\', '/']).to_lowercase();
     match read_hkcu_string("Software\\SnapIt\\Installer", "InstallDir") {
         Some(d) if norm(&d) == norm(&dir.to_string_lossy()) => InstallKind::Msi,
-        // A copy that is neither (a dev build, a hand-copied exe): offer the installer.
         _ => InstallKind::Setup,
     }
 }
 
+#[cfg(target_os = "macos")]
+pub fn install_kind() -> InstallKind {
+    if crate::paths::portable() {
+        InstallKind::Portable
+    } else {
+        InstallKind::Setup
+    }
+}
+
+#[cfg(windows)]
 fn read_hkcu_string(key: &str, value: &str) -> Option<String> {
     use windows::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_SZ};
     let mut buf = [0u16; 1024];
@@ -362,18 +516,28 @@ fn read_hkcu_string(key: &str, value: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..n]))
 }
 
-/// The download matching `kind`, by the release file naming in scripts/package.ps1.
+/// The download matching `kind`.
 pub fn pick_asset(assets: &[(String, String)], kind: InstallKind) -> Option<String> {
-    let want = |name: &str| match kind {
-        InstallKind::Setup => name.ends_with("-setup-x64.exe"),
-        InstallKind::Msi => name.ends_with("-x64.msi"),
-        InstallKind::Portable => name.ends_with("-portable-x64.zip"),
-    };
-    assets.iter().find(|(n, _)| want(n)).map(|(_, u)| u.clone())
+    #[cfg(target_os = "macos")]
+    {
+        let _ = kind;
+        return assets
+            .iter()
+            .find(|(n, _)| n.ends_with(".dmg") || n.ends_with("-macos-arm64.zip") || n.ends_with("-mac.zip"))
+            .map(|(_, u)| u.clone());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let want = |name: &str| match kind {
+            InstallKind::Setup => name.ends_with("-setup-x64.exe"),
+            InstallKind::Msi => name.ends_with("-x64.msi"),
+            InstallKind::Portable => name.ends_with("-portable-x64.zip"),
+        };
+        assets.iter().find(|(n, _)| want(n)).map(|(_, u)| u.clone())
+    }
 }
 
-/// Release notes as plain text for the prompt: the download list is dropped
-/// (the prompt has its own button) and Markdown emphasis is removed.
+/// Release notes as plain text for the prompt.
 pub fn notes_text(md: &str) -> String {
     let body = md.split("### Downloads").next().unwrap_or_default();
     let mut out = String::new();
@@ -397,7 +561,9 @@ pub(crate) fn update_repo() -> String {
     if r.is_empty() { crate::settings::DEFAULT_UPDATE_REPO.to_string() } else { r }
 }
 
-/// Runs the check on a worker thread; the result arrives as WM_UPDATE_RESULT.
+/// Runs the check on a worker thread; the result arrives as WM_UPDATE_RESULT (Windows)
+/// or via the registered update handler (macOS).
+#[cfg(windows)]
 pub fn check_for_updates(manual: bool) {
     let repo = update_repo();
     let hwnd = app::main_hwnd().0 as isize;
@@ -412,18 +578,45 @@ pub fn check_for_updates(manual: bool) {
     });
 }
 
+#[cfg(target_os = "macos")]
+static UPDATE_HANDLER: std::sync::OnceLock<std::sync::Mutex<Option<Box<dyn Fn(UpdateResult) + Send + Sync + 'static>>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+pub fn set_update_handler(f: impl Fn(UpdateResult) + Send + Sync + 'static) {
+    let cell = UPDATE_HANDLER.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut g) = cell.lock() {
+        *g = Some(Box::new(f));
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn check_for_updates(manual: bool) {
+    let repo = update_repo();
+    std::thread::spawn(move || {
+        let res = UpdateResult { result: check(&repo), manual };
+        if let Some(cell) = UPDATE_HANDLER.get() {
+            if let Ok(g) = cell.lock() {
+                if let Some(cb) = g.as_ref() {
+                    cb(res);
+                    return;
+                }
+            }
+        }
+        on_update_result(res);
+    });
+}
+
 static PROMPT_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Shows the update prompt on its own thread (so hotkeys and captures keep working).
-/// "Download" opens the matching installer in the browser; Snap It itself never
-/// downloads or runs anything. The installers close and replace a running copy.
+#[cfg(windows)]
 fn prompt_update(rel: Release) {
     use std::sync::atomic::Ordering;
     if PROMPT_OPEN.swap(true, Ordering::SeqCst) {
-        return; // one prompt at a time
+        return;
     }
     let kind = install_kind();
-    // Portable copies are offered the setup wizard too, so updating always means "run the wizard".
     let download = pick_asset(&rel.assets, if kind == InstallKind::Portable { InstallKind::Setup } else { kind });
     let main = app::main_hwnd().0 as isize;
     let spawned = std::thread::Builder::new().name("snapit-update-prompt".into()).spawn(move || {
@@ -459,7 +652,27 @@ fn prompt_update(rel: Release) {
     }
 }
 
-/// "Don't remind me about this version" (posted by the prompt thread).
+#[cfg(target_os = "macos")]
+fn prompt_update(rel: Release) {
+    use std::sync::atomic::Ordering;
+    if PROMPT_OPEN.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let download = pick_asset(&rel.assets, install_kind());
+    let body = format!(
+        "Snap It {} is available (you have {}). Click to open the release page.",
+        rel.tag,
+        env!("CARGO_PKG_VERSION")
+    );
+    app::with(|s| s.pending_click = Some(app::Click::Url(download.unwrap_or_else(|| rel.page.clone()))));
+    app::post(Command::Notify {
+        title: "Update available".into(),
+        body,
+    });
+    PROMPT_OPEN.store(false, Ordering::SeqCst);
+}
+
+/// "Don't remind me about this version".
 pub fn on_skip_version(tag: String) {
     app::update_settings(|s| s.integration.skipped_version = tag);
 }
@@ -467,7 +680,6 @@ pub fn on_skip_version(tag: String) {
 pub fn on_update_result(r: UpdateResult) {
     match r.result {
         Ok(Some(rel)) => {
-            // "Don't remind me" silences the automatic check for that version; "Check now" still shows it.
             if !r.manual && app::settings().integration.skipped_version == rel.tag {
                 return;
             }
@@ -484,11 +696,9 @@ pub fn on_update_result(r: UpdateResult) {
 /// Re-applies the integration settings (called after the settings window saves).
 pub fn apply(prev: &crate::settings::Integration, next: &crate::settings::Integration) -> Vec<String> {
     let mut errors = Vec::new();
-    // The toggles open showing the real state, so a difference here is a user change. The saved
-    // setting is not compared: the installer or Task Manager may have changed things since.
     if next.start_with_windows != start_with_windows_enabled() {
         if let Err(e) = set_start_with_windows(next.start_with_windows) {
-            errors.push(format!("Start with Windows: {e}"));
+            errors.push(format!("Start at login: {e}"));
         }
     }
     if prev.context_menu != next.context_menu {
@@ -533,6 +743,7 @@ mod tests {
                 a("SnapIt-0.3.0-setup-x64.exe", "github.com"),
                 a("SnapIt-0.3.0-x64.msi", "github.com"),
                 a("SnapIt-0.3.0-evil-setup-x64.exe", "example.com"),
+                a("SnapIt-0.3.0-arm64.dmg", "github.com"),
             ]
         })
     }
@@ -542,14 +753,20 @@ mod tests {
         let rel = parse_release(&release_json()).unwrap();
         assert_eq!(rel.tag, "v0.3.0");
         assert!(rel.assets.iter().all(|(_, u)| u.starts_with("https://github.com/")), "non-GitHub links are dropped");
-        let pick = |k| pick_asset(&rel.assets, k).unwrap();
-        assert!(pick(InstallKind::Setup).ends_with("SnapIt-0.3.0-setup-x64.exe"));
-        assert!(pick(InstallKind::Msi).ends_with("SnapIt-0.3.0-x64.msi"));
-        assert!(pick(InstallKind::Portable).ends_with("SnapIt-0.3.0-portable-x64.zip"));
+        #[cfg(not(target_os = "macos"))]
+        {
+            let pick = |k| pick_asset(&rel.assets, k).unwrap();
+            assert!(pick(InstallKind::Setup).ends_with("SnapIt-0.3.0-setup-x64.exe"));
+            assert!(pick(InstallKind::Msi).ends_with("SnapIt-0.3.0-x64.msi"));
+            assert!(pick(InstallKind::Portable).ends_with("SnapIt-0.3.0-portable-x64.zip"));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(pick_asset(&rel.assets, InstallKind::Setup).unwrap().ends_with(".dmg"));
+        }
         assert_eq!(pick_asset(&[], InstallKind::Setup), None);
     }
 
-    /// Live check against GitHub: `cargo test -p snap-it live_update_check -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn live_update_check() {
@@ -567,5 +784,15 @@ mod tests {
         assert_eq!(t, "Added\n- Spotlight tool (S)");
         let long = "x".repeat(5000);
         assert!(notes_text(&long).ends_with("(See the release notes for the rest.)"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn launch_agent_plist_escapes_paths() {
+        let p = render_launch_agent_plist("/Applications/Snap & It.app/Contents/MacOS/snapit");
+        assert!(p.contains("com.jrankintech.snapit"));
+        assert!(p.contains("Snap &amp; It.app"));
+        assert!(p.contains(crate::BACKGROUND_ARG));
+        assert!(p.contains("<true/>"));
     }
 }

@@ -3,7 +3,9 @@
 
 use std::sync::OnceLock;
 
+#[cfg(windows)]
 use windows::core::PCWSTR;
+#[cfg(windows)]
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
 
 fn wav() -> &'static [u8] {
@@ -46,10 +48,43 @@ fn wav() -> &'static [u8] {
     })
 }
 
+#[cfg(windows)]
 pub fn shutter() {
     unsafe {
         let _ = PlaySoundW(PCWSTR(wav().as_ptr() as *const u16), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
     }
+}
+
+#[cfg(target_os = "macos")]
+static SOUND_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Enables or disables shutter sound playback globally on macOS.
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+pub fn set_enabled(on: bool) {
+    SOUND_ENABLED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(target_os = "macos")]
+pub fn shutter() {
+    if !SOUND_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let bytes = wav();
+    std::thread::spawn(move || {
+        use objc2::AnyThread;
+        use objc2_app_kit::NSSound;
+        use objc2_foundation::NSData;
+
+        objc2::rc::autoreleasepool(|_| {
+            let data = NSData::with_bytes(bytes);
+            if let Some(snd) = NSSound::initWithData(NSSound::alloc(), &data) {
+                let _ = snd.play();
+                // Keep NSSound alive briefly while the 90 ms shutter click plays.
+                std::thread::sleep(std::time::Duration::from_millis(160));
+            }
+        });
+    });
 }
 
 #[cfg(test)]

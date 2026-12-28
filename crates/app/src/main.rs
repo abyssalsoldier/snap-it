@@ -8,6 +8,7 @@ mod clipboard;
 mod commands;
 mod history;
 mod hotkeys;
+mod i18n;
 mod icon;
 mod instance;
 mod integration;
@@ -25,26 +26,36 @@ mod tools;
 mod tray;
 mod ui;
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::sync::OnceLock;
+pub fn log(msg: &str) {
+    #[cfg(debug_assertions)]
+    eprintln!("[snapit] {msg}");
+    #[cfg(not(debug_assertions))]
+    let _ = msg;
+}
 
-use windows::core::{w, Result, HSTRING};
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, ReleaseMutex, TerminateProcess};
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
-    KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW,
-    TranslateMessage, CW_USEDEFAULT, HICON, MSG, WINDOW_EX_STYLE, WM_COMMAND, WM_CONTEXTMENU,
-    WM_COPYDATA, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_INPUT, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-    WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
-};
-use windows::Win32::System::SystemInformation::GetTickCount64;
-use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+#[cfg(windows)]
+mod win_main {
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+    use std::sync::OnceLock;
 
-use actions::Action;
-use app::Command;
+    use windows::core::{w, Result, HSTRING};
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::SystemInformation::GetTickCount64;
+    use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, ReleaseMutex, TerminateProcess};
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
+        KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW,
+        TranslateMessage, CW_USEDEFAULT, HICON, MSG, WINDOW_EX_STYLE, WM_COMMAND, WM_CONTEXTMENU,
+        WM_COPYDATA, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_INPUT, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+        WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
+    };
+
+    use crate::actions::Action;
+    use crate::app::{self, Command};
+    use crate::{bugreport, commands, hotkeys, icon, instance, integration, record_ui, scroll, selftest, settings, shell, tasks, tools, tray, ui, log};
 
 const MAIN_CLASS: &str = "SnapItMainWindow";
 const COPYDATA_ARGS: usize = 0x534E_4150; // "SNAP"
@@ -54,13 +65,6 @@ static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 /// Set by a tray double-click so its trailing button-up is not taken as a new single click.
 static TRAY_SKIP_UP: AtomicBool = AtomicBool::new(false);
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
-
-pub fn log(msg: &str) {
-    #[cfg(debug_assertions)]
-    eprintln!("[snapit] {msg}");
-    #[cfg(not(debug_assertions))]
-    let _ = msg;
-}
 
 /// Makes the main loop run [`drain`] soon. The loop drains after each `DispatchMessageW`, but
 /// *sent* messages (tray icon callbacks, balloon clicks, `WM_COPYDATA` from a second launch)
@@ -207,7 +211,7 @@ fn forward_to_running(args: &[String]) -> bool {
     true
 }
 
-fn main() -> Result<()> {
+pub fn entry() -> Result<()> {
     // Only load DLLs from System32 (blocks DLL planting next to the exe).
     unsafe {
         let _ = windows::Win32::System::LibraryLoader::SetDefaultDllDirectories(windows::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -304,8 +308,10 @@ fn main() -> Result<()> {
     instance::watch(hwnd);
     instance::publish();
 
+    let loaded = settings::Settings::load();
+    crate::i18n::set(loaded.language);
     app::init(app::State {
-        settings: std::rc::Rc::new(settings::Settings::load()),
+        settings: std::rc::Rc::new(loaded),
         main_hwnd: hwnd,
         overlay_open: false,
         last_saved: None,
@@ -529,3 +535,231 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
+} // mod win_main
+
+#[cfg(windows)]
+pub use win_main::*;
+
+#[cfg(windows)]
+fn main() -> windows::core::Result<()> {
+    win_main::entry()
+}
+
+#[cfg(target_os = "macos")]
+mod mac_main {
+    use crate::actions::Action;
+    use crate::app::{self, Command};
+    use crate::{bugreport, commands, hotkeys, instance, integration, log, scroll, settings, tools, tray, ui};
+
+    pub const BACKGROUND_ARG: &str = "--background";
+    const HOTKEY_BASE: u16 = 0x100;
+
+    pub fn wake_main_loop() {
+        ui::platform::mac::wake_main_loop();
+    }
+
+    pub fn request_exit() {
+        ui::platform::mac::request_exit();
+    }
+
+    pub fn suspend_hotkeys() {
+        let old = app::with(|s| std::mem::take(&mut s.bindings));
+        hotkeys::unregister_all(&old);
+    }
+
+    pub fn reregister_hotkeys() -> Vec<String> {
+        let old = app::with(|s| std::mem::take(&mut s.bindings));
+        hotkeys::unregister_all(&old);
+        let s = app::settings();
+        let mut bindings = Vec::new();
+        let mut bad = Vec::new();
+        for (i, wf) in s.workflows.iter().enumerate() {
+            match wf.resolve() {
+                Some((chord, _)) => bindings.push((HOTKEY_BASE + i as u16, chord)),
+                None => bad.push(format!("{} (not understood)", wf.hotkey)),
+            }
+        }
+        let failed = hotkeys::register_all(&bindings);
+        bad.extend(failed.iter().map(|c| c.display()));
+        bindings.retain(|(_, c)| !failed.contains(c));
+        app::with(|st| st.bindings = bindings);
+        bad
+    }
+
+    fn action_for_hotkey(id: u16) -> Option<Action> {
+        let i = id.checked_sub(HOTKEY_BASE)? as usize;
+        app::settings().workflows.get(i)?.resolve().map(|(_, a)| a)
+    }
+
+    fn handle_args(args: &[String]) {
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            match a.as_str() {
+                "--capture" | "-c" => {
+                    let Some(name) = it.next() else { break };
+                    let act = Action::from_name(name).or_else(|| Action::from_name(&format!("capture_{name}")));
+                    match act {
+                        Some(act) => app::post(Command::Run(act)),
+                        None => log(&format!("unknown action '{name}'")),
+                    }
+                }
+                "--edit" | "--pin" => {
+                    let Some(path) = it.next() else { break };
+                    let p = std::path::PathBuf::from(path);
+                    match snapit_gfx::io::load(&p) {
+                        Ok(image) if a == "--edit" => app::post(Command::OpenEditor { image, path: Some(p) }),
+                        Ok(image) => app::post(Command::Pin { image, at: None }),
+                        Err(e) => app::post(Command::Notify { title: "Could not open image".into(), body: e }),
+                    }
+                }
+                "--welcome" => app::post(Command::OpenWelcome),
+                BACKGROUND_ARG => {}
+                "--help" | "-h" => log("snapit [--capture <action>] [--edit <image>] [--pin <image>] [--background] [--welcome] [--quit]"),
+                "--version" | "-V" => log(concat!("Snap It ", env!("CARGO_PKG_VERSION"))),
+                other => log(&format!("ignoring argument '{other}'")),
+            }
+        }
+    }
+
+    pub fn drain() {
+        while let Some(cmd) = app::next_command() {
+            commands::dispatch(cmd);
+        }
+    }
+
+    pub fn main() {
+        bugreport::install_panic_hook();
+        let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+        if args.first().is_some_and(|a| a == "--version" || a == "-V") {
+            println!("Snap It {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+
+        #[cfg(debug_assertions)]
+        if args.first().map(String::as_str) == Some("--selftest") {
+            let dir = args
+                .get(1)
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::env::temp_dir().join("snapit-selftest"));
+            std::process::exit(crate::selftest::run(&dir));
+        }
+
+        if args.iter().any(|a| a == "--quit") {
+            instance::signal_quit();
+            return;
+        }
+
+        // Single-instance lock via flock + Unix domain socket IPC.
+        let _lock = match instance::try_acquire() {
+            Some(l) => l,
+            None => {
+                if !args.is_empty() {
+                    instance::forward_args(&args);
+                } else {
+                    instance::signal_activate();
+                }
+                return;
+            }
+        };
+
+        let first_run = ui::welcome::is_first_run();
+        let _ = ui::platform::mac::init_app();
+
+        let loaded = settings::Settings::load();
+        crate::i18n::set(loaded.language);
+        app::init(app::State {
+            settings: std::rc::Rc::new(loaded),
+            main_hwnd: 0,
+            overlay_open: false,
+            last_saved: None,
+            last_image: None,
+            bindings: Vec::new(),
+            pending_delayed: None,
+            pending_click: None,
+        });
+
+        instance::publish();
+        instance::watch(
+            || {
+                ui::platform::mac::dispatch_to_main(|| request_exit());
+            },
+            || {
+                ui::platform::mac::dispatch_to_main(|| {
+                    app::post(Command::Run(Action::OpenSettings));
+                });
+            },
+            |fwd| {
+                ui::platform::mac::dispatch_to_main(move || {
+                    handle_args(&fwd);
+                });
+            },
+        );
+
+        hotkeys::set_callback(|id| {
+            ui::platform::mac::dispatch_to_main(move || {
+                if let Some(action) = action_for_hotkey(id) {
+                    log(&format!("hotkey: {action:?}"));
+                    app::post(Command::Run(action));
+                }
+            });
+        });
+
+        tray::set_action_handler(|action| {
+            ui::platform::mac::dispatch_to_main(move || {
+                app::post(Command::Run(action));
+            });
+        });
+
+        tools::set_result_handler(|res| {
+            ui::platform::mac::dispatch_to_main(move || {
+                tools::on_result(res);
+            });
+        });
+
+        integration::set_update_handler(|res| {
+            ui::platform::mac::dispatch_to_main(move || {
+                integration::on_update_result(res);
+            });
+        });
+
+        scroll::set_done_handler(|done| {
+            ui::platform::mac::dispatch_to_main(move || {
+                scroll::on_done(done);
+            });
+        });
+
+        if let Err(e) = tray::add() {
+            log(&format!("tray icon failed: {e}"));
+        }
+
+        let failed = reregister_hotkeys();
+        if !failed.is_empty() {
+            log(&format!("hotkeys unavailable: {}", failed.join(", ")));
+            tray::notify(
+                "Some hotkeys are in use by another app",
+                &format!("{}\nChange them in Settings, or close the other app.", failed.join(", ")),
+            );
+        }
+        bugreport::check_previous_crash();
+
+        let setup_due = ui::welcome::is_due(first_run, &app::settings());
+        if args.is_empty() {
+            app::post(if setup_due { Command::OpenWelcome } else { Command::Run(Action::OpenSettings) });
+        }
+
+        if app::settings().integration.update_check {
+            integration::check_for_updates(false);
+        }
+
+        handle_args(&args);
+        drain();
+        ui::platform::mac::run_event_loop();
+
+        tray::remove();
+        let bindings = app::with(|s| std::mem::take(&mut s.bindings));
+        hotkeys::unregister_all(&bindings);
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use mac_main::*;

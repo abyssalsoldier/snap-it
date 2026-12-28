@@ -42,6 +42,8 @@ pub struct Toolbar<B> {
     pub btn: f32,
     /// Leave a dotted grip before the first button, for a toolbar that can be dragged.
     pub grip: bool,
+    /// When true, `draw()` skips the hover tooltip so the caller can paint it on top later.
+    pub defer_tip: bool,
 }
 
 pub const BTN: f32 = 34.0;
@@ -54,7 +56,7 @@ const GRIP: f32 = 12.0;
 
 impl<B: Copy + PartialEq> Toolbar<B> {
     pub fn new(buttons: Vec<Button<B>>, scale: f32) -> Self {
-        Toolbar { buttons, x: 0.0, y: 0.0, scale, hover: None, vertical: false, btn: BTN, grip: false }
+        Toolbar { buttons, x: 0.0, y: 0.0, scale, hover: None, vertical: false, btn: BTN, grip: false, defer_tip: false }
     }
 
     /// Unscaled (row, offset along the row) of each button.
@@ -202,6 +204,14 @@ impl<B: Copy + PartialEq> Toolbar<B> {
                 }
             }
         }
+        if !self.defer_tip {
+            self.draw_hover_tip(pm, t);
+        }
+    }
+
+    pub fn draw_hover_tip(&self, pm: &mut PixmapMut, t: &Theme) {
+        let s = self.scale;
+        let (_, h) = self.size();
         if let Some(i) = self.hover {
             let (bx, by, sz) = self.button_rect(i);
             let tip = self.buttons[i].tip;

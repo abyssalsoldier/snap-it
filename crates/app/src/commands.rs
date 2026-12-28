@@ -2,6 +2,7 @@
 
 use snapit_capture as cap;
 use snapit_gfx::Rect;
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetTimer};
 
 use crate::actions::Action;
@@ -23,7 +24,12 @@ pub fn dispatch(cmd: Command) {
         Command::StopRecording(cancel) => crate::record_ui::stop(cancel),
         Command::Ocr(img) => crate::tools::ocr(img),
         Command::ScanQr(img) => crate::tools::scan_qr(img),
-        Command::Notify { title, body } => crate::tray::notify(app::main_hwnd(), &title, &body),
+        Command::Notify { title, body } => {
+            #[cfg(windows)]
+            crate::tray::notify(app::main_hwnd(), &title, &body);
+            #[cfg(not(windows))]
+            crate::tray::notify(&title, &body);
+        }
         Command::OpenLastCapture => open_last(),
         Command::ReloadSettings => {
             let failed = crate::reregister_hotkeys();
@@ -53,12 +59,42 @@ fn open_last() {
     }
 }
 
+#[cfg(windows)]
 fn cursor() -> (i32, i32) {
     let mut p = Default::default();
     unsafe {
         let _ = GetCursorPos(&mut p);
     }
     (p.x, p.y)
+}
+
+#[cfg(target_os = "macos")]
+pub fn cursor() -> (i32, i32) {
+    use std::ffi::c_void;
+    use objc2_core_foundation::CGPoint;
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn CGEventCreate(source: *const c_void) -> *mut c_void;
+        fn CGEventGetLocation(event: *const c_void) -> CGPoint;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    let scale = crate::ui::platform::mac::primary_scale() as f64;
+    unsafe {
+        let ev = CGEventCreate(std::ptr::null());
+        if ev.is_null() {
+            return (0, 0);
+        }
+        let pt = CGEventGetLocation(ev);
+        CFRelease(ev);
+        ((pt.x * scale).round() as i32, (pt.y * scale).round() as i32)
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn cursor() -> (i32, i32) {
+    (0, 0)
 }
 
 fn grab(r: Rect, kind: Action, title: String) {
@@ -86,8 +122,22 @@ pub fn run_action(a: Action, allow_delay: bool) {
     }
     if allow_delay && is_delayable(a) && s.capture_delay_ms > 0 {
         app::with(|st| st.pending_delayed = Some(a));
+        #[cfg(windows)]
         unsafe {
             SetTimer(Some(app::main_hwnd()), TIMER_DELAY, s.capture_delay_ms, None);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let delay = std::time::Duration::from_millis(s.capture_delay_ms as u64);
+            std::thread::spawn(move || {
+                std::thread::sleep(delay);
+                crate::ui::platform::mac::dispatch_to_main(|| {
+                    if let Some(a) = app::with(|st| st.pending_delayed.take()) {
+                        app::post(Command::RunNow(a));
+                        crate::drain();
+                    }
+                });
+            });
         }
         return;
     }

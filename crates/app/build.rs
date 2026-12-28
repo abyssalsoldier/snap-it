@@ -1,7 +1,8 @@
-use embed_manifest::manifest::{DpiAwareness, ExecutionLevel};
-use embed_manifest::{embed_manifest, new_manifest};
-
+#[cfg(target_os = "windows")]
 fn main() {
+    use embed_manifest::manifest::{DpiAwareness, ExecutionLevel};
+    use embed_manifest::{embed_manifest, new_manifest};
+
     if std::env::var_os("CARGO_CFG_WINDOWS").is_none() {
         return;
     }
@@ -59,3 +60,6 @@ END
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../../assets/snapit.ico");
 }
+
+#[cfg(not(target_os = "windows"))]
+fn main() {}

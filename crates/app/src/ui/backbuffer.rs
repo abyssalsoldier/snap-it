@@ -1,13 +1,20 @@
-//! A GDI DIB section whose memory tiny-skia draws into directly, so presenting a
-//! frame is one `BitBlt` with no pixel conversion (see the BGRA note in `snapit-gfx`).
+//! Off-screen BGRA pixel buffer whose memory tiny-skia draws into directly.
+//!
+//! - On Windows: a GDI DIB section presented via `BitBlt` with no pixel conversion.
+//! - On macOS: an aligned `Vec<u8>` BGRA buffer wrapped in a `CGImage` and presented
+//!   on the view's `CALayer`.
 
 use snapit_gfx::tiny_skia::PixmapMut;
+#[cfg(windows)]
 use snapit_gfx::Rect;
+
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
 };
 
+#[cfg(windows)]
 pub struct Backbuffer {
     dc: HDC,
     bmp: HBITMAP,
@@ -17,6 +24,7 @@ pub struct Backbuffer {
     pub h: u32,
 }
 
+#[cfg(windows)]
 impl Backbuffer {
     pub fn new(w: u32, h: u32) -> Option<Backbuffer> {
         let (w, h) = (w.max(1), h.max(1));
@@ -71,6 +79,7 @@ impl Backbuffer {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Backbuffer {
     fn drop(&mut self) {
         unsafe {
@@ -83,6 +92,7 @@ impl Drop for Backbuffer {
 
 /// Handles WM_PAINT by blitting only the rectangles of the update region (not its
 /// bounding box), so two small changes far apart don't copy the space between them.
+#[cfg(windows)]
 pub fn paint_region(hwnd: windows::Win32::Foundation::HWND, bb: Option<&Backbuffer>) {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Gdi::{
@@ -125,6 +135,7 @@ pub fn paint_region(hwnd: windows::Win32::Foundation::HWND, bb: Option<&Backbuff
 }
 
 /// Handles WM_PAINT by blitting the dirty part of `bb`.
+#[cfg(windows)]
 pub fn paint(hwnd: windows::Win32::Foundation::HWND, bb: Option<&Backbuffer>) {
     use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
     unsafe {
@@ -135,5 +146,88 @@ pub fn paint(hwnd: windows::Win32::Foundation::HWND, bb: Option<&Backbuffer>) {
             bb.present(hdc, Rect::from_ltrb(r.left, r.top, r.right, r.bottom));
         }
         let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub struct Backbuffer {
+    buf: Vec<u8>,
+    pub w: u32,
+    pub h: u32,
+}
+
+#[cfg(target_os = "macos")]
+impl Backbuffer {
+    pub fn new(w: u32, h: u32) -> Option<Backbuffer> {
+        let (w, h) = (w.max(1), h.max(1));
+        let len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+        Some(Backbuffer { buf: vec![0u8; len], w, h })
+    }
+
+    /// Recreates the buffer if the size changed. Contents are not preserved.
+    pub fn ensure(slot: &mut Option<Backbuffer>, w: u32, h: u32) {
+        if slot.as_ref().is_none_or(|b| b.w != w.max(1) || b.h != h.max(1)) {
+            *slot = Backbuffer::new(w, h);
+        }
+    }
+
+    pub fn pixmap(&mut self) -> PixmapMut<'_> {
+        PixmapMut::from_bytes(&mut self.buf, self.w, self.h).expect("valid size")
+    }
+
+    /// A copy of the current contents (opaque).
+    pub fn to_pixmap(&self) -> Option<snapit_gfx::tiny_skia::Pixmap> {
+        snapit_gfx::io::from_bgra_opaque(self.w, self.h, self.buf.clone())
+    }
+
+    /// Builds a `CGImage` from the BGRA pixel buffer for presentation via `CALayer`.
+    pub fn to_cgimage(&self) -> Option<objc2_core_foundation::CFRetained<objc2_core_graphics::CGImage>> {
+        use objc2_core_foundation::CFData;
+        use objc2_core_graphics::{
+            CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage,
+            CGImageAlphaInfo, CGImageByteOrderInfo,
+        };
+        let cs = CGColorSpace::new_device_rgb()?;
+        let data = CFData::from_bytes(&self.buf);
+        let provider = CGDataProvider::with_cf_data(Some(&data))?;
+        let bitmap_info = CGBitmapInfo(
+            CGImageByteOrderInfo::Order32Little.0 | CGImageAlphaInfo::PremultipliedFirst.0,
+        );
+        let bytes_per_row = (self.w as usize) * 4;
+        unsafe {
+            CGImage::new(
+                self.w as usize,
+                self.h as usize,
+                8,
+                32,
+                bytes_per_row,
+                Some(&cs),
+                bitmap_info,
+                Some(&provider),
+                std::ptr::null(),
+                false,
+                CGColorRenderingIntent::RenderingIntentDefault,
+            )
+        }
+    }
+
+    pub fn present(&self, handle: super::platform::mac::WinHandle) {
+        super::platform::mac::present_backbuffer(handle, self);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mac_backbuffer_creates_bgra_and_cgimage() {
+        let mut bb = Backbuffer::new(16, 12).expect("backbuffer");
+        bb.pixmap().fill(snapit_gfx::Rgba::rgb(255, 0, 0).color());
+        let pm = bb.to_pixmap().expect("to_pixmap");
+        assert_eq!((pm.width(), pm.height()), (16, 12));
+        let img = bb.to_cgimage().expect("cgimage");
+        assert_eq!(objc2_core_graphics::CGImage::width(Some(&img)), 16);
+        assert_eq!(objc2_core_graphics::CGImage::height(Some(&img)), 12);
     }
 }

@@ -1,0 +1,205 @@
+# Builds the macOS Apple Silicon (arm64) .dmg and SHA-256 checksum on every push to master
+# and publishes them to the GitHub release for the workspace version (vX.Y.Z from Cargo.toml).
+#
+# - Version release already exists (e.g. created by release.yml on Windows): attaches the macOS
+#   assets if they are not already attached, never overwriting published downloads.
+# - Version not released yet: creates the release (and tag, if missing) using CHANGELOG.md notes.
+#
+# Optional code signing: add repository secrets MACOS_CERT_P12_BASE64 (base64-encoded .p12) and
+# MACOS_CERT_PASSWORD (and optionally MACOS_CODESIGN_IDENTITY). Without them, package-mac.sh
+# falls back to ad-hoc signing.
+#
+# NOTE (CI/CD hardening): Pin third-party actions below to full 40-char commit SHAs once verified
+# against upstream releases.
+
+name: Release (macOS)
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-mac-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: macos-15
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Fetch Cargo dependencies
+        run: cargo fetch --locked
+
+      - name: Run workspace tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test_log="${RUNNER_TEMP}/cargo-test.log"
+          if cargo test --workspace --offline 2>&1 | tee "${test_log}"; then
+            exit 0
+          fi
+          # Headless macOS runners may lack VideoToolbox XPC hardware encoding services.
+          # Only fall back to skipping encodes_synthetic_h264_mp4 when that specific error occurs.
+          if grep -q "encodes_synthetic_h264_mp4" "${test_log}" && grep -q "Cannot Encode" "${test_log}"; then
+            echo "::warning::VideoToolbox XPC unavailable on headless runner; re-running workspace tests without encodes_synthetic_h264_mp4."
+            cargo test --workspace --offline -- --skip encodes_synthetic_h264_mp4
+          else
+            exit 1
+          fi
+
+      - name: Build and package macOS DMG
+        shell: bash
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${MACOS_CERT_P12_BASE64}" && -n "${MACOS_CERT_PASSWORD}" ]]; then
+            echo "==> Importing macOS signing certificate into temporary keychain"
+            cert_path="${RUNNER_TEMP}/snapit-cert.p12"
+            keychain_path="${RUNNER_TEMP}/snapit-signing.keychain-db"
+            keychain_password="$(openssl rand -base64 32)"
+            echo "::add-mask::${keychain_password}"
+
+            printf '%s' "${MACOS_CERT_P12_BASE64}" | base64 --decode > "${cert_path}"
+            chmod 600 "${cert_path}"
+
+            security create-keychain -p "${keychain_password}" "${keychain_path}"
+            security set-keychain-settings -lut 21600 "${keychain_path}"
+            security unlock-keychain -p "${keychain_password}" "${keychain_path}"
+            security import "${cert_path}" -P "${MACOS_CERT_PASSWORD}" -A -t cert -f pkcs12 -k "${keychain_path}"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${keychain_password}" "${keychain_path}"
+
+            existing_keychains=()
+            while IFS= read -r line; do
+              line="${line#"${line%%[![:space:]]*}"}"
+              line="${line#\"}"
+              line="${line%\"}"
+              if [[ -n "${line}" ]]; then
+                existing_keychains+=("${line}")
+              fi
+            done < <(security list-keychains -d user)
+            security list-keychains -d user -s "${keychain_path}" "${existing_keychains[@]}"
+
+            identity="${MACOS_CODESIGN_IDENTITY}"
+            if [[ -z "${identity}" ]]; then
+              identity="$(security find-identity -v -p codesigning "${keychain_path}" | awk -F'"' '/Developer ID Application/ { print $2; exit }')"
+            fi
+            if [[ -z "${identity}" ]]; then
+              identity="$(security find-identity -v -p codesigning "${keychain_path}" | awk -F'"' '/1\)/ { print $2; exit }')"
+            fi
+            if [[ -z "${identity}" ]]; then
+              echo "error: no valid codesigning identity found in temporary keychain" >&2
+              exit 1
+            fi
+
+            CODESIGN_IDENTITY="${identity}" ./scripts/package-mac.sh --arch arm64
+          else
+            echo "==> No macOS signing secrets set; using ad-hoc signing"
+            ./scripts/package-mac.sh --arch arm64
+          fi
+
+      - name: Clean up temporary keychain
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f "${RUNNER_TEMP}/snapit-cert.p12"
+          keychain_path="${RUNNER_TEMP}/snapit-signing.keychain-db"
+          if [[ -f "${keychain_path}" ]]; then
+            security delete-keychain "${keychain_path}" || true
+          fi
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: snapit-macos-arm64
+          path: |
+            dist/SnapIt-*-macos-arm64.dmg
+            dist/SHA256SUMS-macos-arm64.txt
+          if-no-files-found: error
+
+      - name: Publish or attach macOS assets to GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          version="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
+          if [[ -z "${version}" ]]; then
+            echo "error: version not found in Cargo.toml" >&2
+            exit 1
+          fi
+          tag="v${version}"
+          dmg="dist/SnapIt-${version}-macos-arm64.dmg"
+          sums="dist/SHA256SUMS-macos-arm64.txt"
+
+          if [[ ! -f "${dmg}" || ! -f "${sums}" ]]; then
+            echo "error: expected release assets missing: ${dmg} / ${sums}" >&2
+            exit 1
+          fi
+
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            existing_assets="$(gh release view "${tag}" --json assets --jq '.assets[].name')"
+            to_upload=()
+            for f in "${dmg}" "${sums}"; do
+              base="$(basename "${f}")"
+              if printf '%s\n' "${existing_assets}" | grep -Fxq "${base}"; then
+                echo "::notice::${base} is already attached to ${tag}; skipping upload."
+              else
+                to_upload+=("${f}")
+              fi
+            done
+            if [[ "${#to_upload[@]}" -gt 0 ]]; then
+              gh release upload "${tag}" "${to_upload[@]}"
+            fi
+            exit 0
+          fi
+
+          notes_file="${RUNNER_TEMP}/notes.md"
+          VERSION="${version}" NOTES_FILE="${notes_file}" python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          version = os.environ["VERSION"]
+          log = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          section = ""
+          for heading in (re.escape(f"[{version}]"), r"\[Unreleased\]"):
+              match = re.search(rf"(?ms)^## {heading}[^\n]*\n(.*?)(?=^## |\Z)", log)
+              if match and match.group(1).strip():
+                  section = match.group(1).strip()
+                  break
+
+          notes = (
+              f"{section}\n\n"
+              f"### Downloads\n"
+              f"- **SnapIt-{version}-macos-arm64.dmg**: macOS Apple Silicon (arm64) app bundle installer\n\n"
+              f"SHA-256 checksums are in SHA256SUMS-macos-arm64.txt.\n"
+          )
+          pathlib.Path(os.environ["NOTES_FILE"]).write_text(notes, encoding="utf-8")
+          PY
+
+          gh release create "${tag}" "${dmg}" "${sums}" \
+            --target "${TARGET_SHA}" \
+            --title "Snap It ${version}" \
+            --notes-file "${notes_file}"

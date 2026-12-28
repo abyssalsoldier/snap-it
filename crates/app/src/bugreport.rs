@@ -7,7 +7,9 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
 use windows::core::HSTRING;
+#[cfg(windows)]
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
 
 use crate::app::{self, Command};
@@ -101,6 +103,7 @@ pub fn crash_log_time() -> Option<u64> {
     m.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
 }
 
+#[cfg(windows)]
 fn hklm_string(key: &str, value: &str) -> Option<String> {
     let mut buf = [0u16; 256];
     let mut size = (buf.len() * 2) as u32;
@@ -112,6 +115,7 @@ fn hklm_string(key: &str, value: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..n]))
 }
 
+#[cfg(windows)]
 fn hklm_dword(key: &str, value: &str) -> Option<u32> {
     let mut v: u32 = 0;
     let mut len = std::mem::size_of::<u32>() as u32;
@@ -120,7 +124,8 @@ fn hklm_dword(key: &str, value: &str) -> Option<u32> {
 }
 
 /// e.g. "Windows 11 Pro 23H2 (build 22631.4460)". Read-only registry lookups.
-fn windows_version() -> String {
+#[cfg(windows)]
+fn os_version() -> (String, String) {
     const NT: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
     let build = hklm_string(NT, "CurrentBuild").unwrap_or_default();
     let mut name = hklm_string(NT, "ProductName").unwrap_or_else(|| "Windows".into());
@@ -130,7 +135,20 @@ fn windows_version() -> String {
     }
     let display = hklm_string(NT, "DisplayVersion").unwrap_or_default();
     let ubr = hklm_dword(NT, "UBR").map(|u| format!(".{u}")).unwrap_or_default();
-    format!("{name} {display} (build {build}{ubr})").replace("  ", " ")
+    ("Windows".into(), format!("{name} {display} (build {build}{ubr})").replace("  ", " "))
+}
+
+#[cfg(target_os = "macos")]
+fn os_version() -> (String, String) {
+    use objc2_foundation::NSProcessInfo;
+    let info = NSProcessInfo::processInfo();
+    let ver = info.operatingSystemVersionString().to_string();
+    ("macOS".into(), ver)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn os_version() -> (String, String) {
+    ("OS".into(), std::env::consts::OS.into())
 }
 
 /// The environment summary placed in the issue. Only settings on this list are
@@ -144,7 +162,8 @@ pub fn diagnostics() -> String {
     };
     let mut d = String::new();
     let _ = writeln!(d, "- Snap It: {} ({kind})", env!("CARGO_PKG_VERSION"));
-    let _ = writeln!(d, "- Windows: {}", windows_version());
+    let (os_label, os_ver) = os_version();
+    let _ = writeln!(d, "- {os_label}: {os_ver}");
     let mons = snapit_capture::monitors();
     let list: Vec<String> = mons
         .iter()
@@ -154,7 +173,7 @@ pub fn diagnostics() -> String {
     let _ = writeln!(d, "- Format: {:?}, theme: {:?}", s.format, s.theme);
     let _ = writeln!(
         d,
-        "- Scrolling capture: {}, update check: {}, start with Windows: {}, context menu: {}",
+        "- Scrolling capture: {}, update check: {}, start at login: {}, context menu: {}",
         s.scrolling_capture, s.integration.update_check, s.integration.start_with_windows, s.integration.context_menu
     );
     d

@@ -7,6 +7,8 @@ license.workspace = true
 
 [dependencies]
 snapit-gfx = { path = "../gfx" }
+
+[target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -16,6 +18,41 @@ windows = { version = "0.61", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", features = [
+    "NSArray",
+    "NSDictionary",
+    "NSError",
+    "NSGeometry",
+    "NSString",
+] }
+objc2-core-foundation = { version = "0.3", features = [
+    "CFArray",
+    "CFCGTypes",
+    "CFData",
+    "CFDictionary",
+    "CFNumber",
+    "CFString",
+] }
+objc2-core-graphics = { version = "0.3", features = [
+    "CGBitmapContext",
+    "CGColorSpace",
+    "CGContext",
+    "CGDataProvider",
+    "CGDirectDisplay",
+    "CGImage",
+    "CGWindow",
+    "CGWindowLevel",
+] }
+objc2-app-kit = { version = "0.3", features = [
+    "NSRunningApplication",
+    "NSScreen",
+    "NSWorkspace",
+] }
+objc2-screen-capture-kit = "0.3"
 
 [lints]
 workspace = true

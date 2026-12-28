@@ -12,8 +12,11 @@ use std::cell::Cell;
 use snapit_gfx::effects::rounded_rect;
 use snapit_gfx::tiny_skia::{FillRule, Pixmap, PixmapMut, PixmapPaint, Transform};
 use snapit_gfx::{text, Rect};
+#[cfg(windows)]
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+#[cfg(windows)]
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, LoadCursorW, SetCursor, SetForegroundWindow, ShowWindow, HTCLIENT, IDC_ARROW,
     IDC_HAND, SW_SHOW, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
@@ -21,12 +24,25 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SYSKEYDOWN, WM_SYSKEYUP, WS_CAPTION, WS_MINIMIZEBOX, WS_SYSMENU, WINDOW_EX_STYLE,
 };
 
-use super::a11y::{vk::*, Access, Action as AxAction, Node, Role};
+use super::a11y::{vk::*, Access, Node, Role};
+#[cfg(windows)]
+use super::a11y::Action as AxAction;
 use super::chrome::Chrome;
 use super::icons::{self, Icon};
 use super::theme::{self, Theme};
 use super::widgets::{self, BtnStyle};
-use super::{backbuffer, Backbuffer, Handler, Win};
+#[cfg(windows)]
+use super::{backbuffer, Handler};
+use super::backbuffer::Backbuffer;
+use super::Win;
+#[cfg(target_os = "macos")]
+use super::event::{CursorKind, Key, MouseButton, UiEvent, WindowStyle};
+#[cfg(target_os = "macos")]
+use super::platform::mac::{self, MacHandler, WinHandle};
+#[cfg(windows)]
+type Owner = HWND;
+#[cfg(not(windows))]
+type Owner = isize;
 use crate::actions::Action;
 use crate::app::{self, Command};
 use crate::hotkeys::Chord;
@@ -45,6 +61,7 @@ const PRTSC_SINCE: u32 = 2;
 /// Preserved for `--selftest` (`WM_COMMAND` with `ID_NEXT`).
 pub const ID_NEXT: u16 = 102;
 /// `--selftest` only: show the Hotkeys step with the Print Screen offer visible.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const ID_TEST_PRTSC: u16 = 103;
 
 const STEPS: [&str; 5] = [
@@ -76,6 +93,8 @@ enum Hit {
     Skip,
     CheckKeys,
     KeyboardSettings,
+    #[cfg(target_os = "macos")]
+    ScreenRecordingSettings,
     Hotkey(usize),
     Toggle(u16),
 }
@@ -141,6 +160,8 @@ fn key(h: Hit) -> u32 {
         Hit::Skip => 3,
         Hit::CheckKeys => 4,
         Hit::KeyboardSettings => 5,
+        #[cfg(target_os = "macos")]
+        Hit::ScreenRecordingSettings => 6,
         Hit::Hotkey(i) => 0x100 + i as u32,
         Hit::Toggle(id) => 0x200 + id as u32,
     }
@@ -153,6 +174,8 @@ fn decode(k: u32) -> Option<Hit> {
         3 => Hit::Skip,
         4 => Hit::CheckKeys,
         5 => Hit::KeyboardSettings,
+        #[cfg(target_os = "macos")]
+        6 => Hit::ScreenRecordingSettings,
         0x100..=0x1FF => Hit::Hotkey((k - 0x100) as usize),
         0x200..=0x2FF => Hit::Toggle((k - 0x200) as u16),
         _ => return None,
@@ -169,6 +192,18 @@ const STATUS_KEY: u32 = 0x3FE;
 /// True when Snap It has never saved settings for this user (or portable folder).
 pub fn is_first_run() -> bool {
     !crate::paths::settings_file().exists()
+}
+
+/// Screen Recording permission status on macOS.
+#[cfg(target_os = "macos")]
+pub fn has_screen_permission() -> bool {
+    snapit_capture::has_screen_permission()
+}
+
+/// Opens macOS System Settings -> Privacy & Security -> Screen Recording.
+#[cfg(target_os = "macos")]
+pub fn open_screen_recording_settings() {
+    crate::shell::open_screen_recording_settings();
 }
 
 /// Whether setup should open by itself: on the first run, or once after an update that
@@ -197,12 +232,18 @@ fn print_screen() -> Option<Chord> {
 }
 
 /// Whether to offer turning off Windows' Print Screen → screen capture setting.
+#[cfg(windows)]
 fn print_screen_offer() -> bool {
     match crate::integration::print_screen_opens_snipping() {
         Some(on) => on,
         // Never changed: the default depends on the Windows build, so test the key itself.
         None => !super::headless() && print_screen().is_some_and(|p| !unavailable(&[p]).is_empty()),
     }
+}
+
+#[cfg(not(windows))]
+fn print_screen_offer() -> bool {
+    false
 }
 
 /// Label text, marked "(new)" if the item was added after the setup this user last saw.
@@ -215,14 +256,25 @@ fn tagged(text: &str, since: u32, seen: u32) -> String {
 }
 
 pub fn open() {
-    let existing = OPEN.with(|o| o.get());
-    if existing != 0 {
-        unsafe {
-            let h = HWND(existing as *mut _);
-            let _ = ShowWindow(h, SW_SHOW);
-            let _ = SetForegroundWindow(h);
+    #[cfg(windows)]
+    {
+        let existing = OPEN.with(|o| o.get());
+        if existing != 0 {
+            unsafe {
+                let h = HWND(existing as *mut _);
+                let _ = ShowWindow(h, SW_SHOW);
+                let _ = SetForegroundWindow(h);
+            }
+            return;
         }
-        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let existing = OPEN.with(|o| o.get());
+        if existing != 0 {
+            mac::show(WinHandle(existing), true);
+            return;
+        }
     }
     let s = (*app::settings()).clone();
     let hotkeys = HOTKEY_ACTIONS.iter().map(|(a, _)| s.hotkey_for(*a).unwrap_or_default()).collect();
@@ -267,14 +319,35 @@ pub fn open() {
         key_status: None,
     };
 
-    let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    match super::create("SnapItWelcome", WINDOW_EX_STYLE(0), style, "Snap It Setup", r, None, Box::new(ww)) {
-        Ok(hwnd) => {
-            Chrome::init(hwnd);
-            OPEN.with(|o| o.set(hwnd.0 as isize));
-            super::show(hwnd, true);
+    #[cfg(windows)]
+    {
+        let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        match super::create("SnapItWelcome", WINDOW_EX_STYLE(0), style, "Snap It Setup", r, None, Box::new(ww)) {
+            Ok(hwnd) => {
+                Chrome::init(hwnd);
+                OPEN.with(|o| o.set(hwnd.0 as isize));
+                super::show(hwnd, true);
+            }
+            Err(e) => crate::log(&format!("welcome: {e}")),
         }
-        Err(e) => crate::log(&format!("welcome: {e}")),
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let style = WindowStyle {
+            class: "SnapItWelcome",
+            title: "Snap It Setup".into(),
+            rect: r,
+            resizable: false,
+            minimizable: true,
+            ..Default::default()
+        };
+        match mac::create_window(style, Box::new(ww)) {
+            Ok(h) => {
+                OPEN.with(|o| o.set(h.0));
+                mac::show(h, true);
+            }
+            Err(e) => crate::log(&format!("welcome: {e}")),
+        }
     }
 }
 
@@ -319,6 +392,7 @@ fn apply_hotkeys(workflows: &[Workflow], chosen: &[(Action, String)]) -> Result<
     Ok(out)
 }
 
+#[cfg(windows)]
 fn unavailable(chords: &[Chord]) -> Vec<Chord> {
     let hwnd = app::main_hwnd();
     crate::suspend_hotkeys();
@@ -329,7 +403,25 @@ fn unavailable(chords: &[Chord]) -> Vec<Chord> {
     failed
 }
 
+#[cfg(target_os = "macos")]
+fn unavailable(chords: &[Chord]) -> Vec<Chord> {
+    crate::suspend_hotkeys();
+    let probe: Vec<(u16, Chord)> = chords.iter().enumerate().map(|(i, c)| (PROBE_BASE + i as u16, *c)).collect();
+    let failed = crate::hotkeys::register_all(&probe);
+    crate::hotkeys::unregister_all(&probe);
+    let _ = crate::reregister_hotkeys();
+    failed
+}
+
 impl WelcomeWin {
+    #[cfg(windows)]
+    fn owner(w: &Win) -> Owner {
+        w.hwnd
+    }
+    #[cfg(not(windows))]
+    fn owner(w: &Win) -> Owner {
+        w.handle.0
+    }
     /// Records a control drawn in `r` for clicks, the Tab order and screen readers.
     fn add(&mut self, r: Rect, h: Hit, name: &str, help: &str) {
         self.hits.push((r, h));
@@ -400,6 +492,8 @@ impl WelcomeWin {
                 }
             }
             Hit::KeyboardSettings => crate::shell::open_keyboard_settings(),
+            #[cfg(target_os = "macos")]
+            Hit::ScreenRecordingSettings => open_screen_recording_settings(),
             Hit::Hotkey(i) => self.set_hk_focus(Some(i)),
             Hit::Toggle(id) => {
                 if let Some(b) = self.toggle_field(id) {
@@ -496,7 +590,7 @@ impl WelcomeWin {
         self.set_hk_focus(None);
         if self.page == 1 {
             if let Err(e) = apply_hotkeys(&self.orig.workflows, &self.chosen_hotkeys()) {
-                return super::dialogs::info(Some(w.hwnd), "Snap It", &e);
+                return super::dialogs::info(Some(Self::owner(w)), "Snap It", &e);
             }
             let taken = self.check_keys();
             if !taken.is_empty() && !super::headless() {
@@ -517,12 +611,12 @@ impl WelcomeWin {
     fn finish(&mut self, w: &mut Win) {
         let next = match self.collect() {
             Ok(n) => n,
-            Err(e) => return super::dialogs::info(Some(w.hwnd), "Snap It", &e),
+            Err(e) => return super::dialogs::info(Some(Self::owner(w)), "Snap It", &e),
         };
         let prev = app::settings();
         let mut errors = crate::integration::apply(&prev.integration, &next.integration);
         if let Err(e) = next.save() {
-            return super::dialogs::info(Some(w.hwnd), "Snap It", &format!("Could not save settings.\n{e}"));
+            return super::dialogs::info(Some(Self::owner(w)), "Snap It", &format!("Could not save settings.\n{e}"));
         }
         let check_updates = next.integration.update_check && !prev.integration.update_check;
         app::with(|st| st.settings = std::rc::Rc::new(next));
@@ -547,7 +641,7 @@ impl WelcomeWin {
             crate::integration::check_for_updates(false);
         }
         if !errors.is_empty() {
-            super::dialogs::info(Some(w.hwnd), "Snap It", &errors.join("\n"));
+            super::dialogs::info(Some(Self::owner(w)), "Snap It", &errors.join("\n"));
         }
         if self.try_now {
             app::post(Command::Run(Action::CaptureRegion));
@@ -563,13 +657,20 @@ impl WelcomeWin {
 
     // ---------- Rendering ----------
 
-    fn render(&mut self, hwnd: HWND) {
-        let mut rc = RECT::default();
-        unsafe {
-            let _ = GetClientRect(hwnd, &mut rc);
+    fn render(&mut self, hwnd: Owner) {
+        #[cfg(windows)]
+        {
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut rc);
+            }
+            self.client = (rc.right.max(1), rc.bottom.max(1));
+            self.scale = super::dpi_scale(hwnd);
         }
-        self.client = (rc.right.max(1), rc.bottom.max(1));
-        self.scale = super::dpi_scale(hwnd);
+        #[cfg(target_os = "macos")]
+        {
+            self.scale = super::dpi_scale(WinHandle(hwnd));
+        }
         Backbuffer::ensure(&mut self.bb, self.client.0 as u32, self.client.1 as u32);
         let Some(mut bb) = self.bb.take() else { return };
         self.hits.clear();
@@ -763,8 +864,10 @@ impl WelcomeWin {
 
         let kbd_w = (224.0 * s) as i32;
         let kbd_r = Rect::new((pad + cw) as i32 - kbd_w, y as i32, kbd_w, (32.0 * s) as i32);
-        widgets::draw_button(pm, &t, kbd_r, "Windows keyboard settings", None, BtnStyle::Ghost, self.hover == Some(Hit::KeyboardSettings), false, s);
-        self.add(kbd_r, Hit::KeyboardSettings, "Open Windows keyboard settings", "");
+        let kbd_label = if cfg!(target_os = "macos") { "macOS keyboard settings" } else { "Windows keyboard settings" };
+        let kbd_ax = if cfg!(target_os = "macos") { "Open macOS keyboard settings" } else { "Open Windows keyboard settings" };
+        widgets::draw_button(pm, &t, kbd_r, kbd_label, None, BtnStyle::Ghost, self.hover == Some(Hit::KeyboardSettings), false, s);
+        self.add(kbd_r, Hit::KeyboardSettings, kbd_ax, "");
 
         if let Some((ok, ref msg)) = self.key_status {
             let c = if ok { t.success } else { t.danger };
@@ -776,29 +879,72 @@ impl WelcomeWin {
         let sr = Rect::new(chk_r.right() + (12.0 * s) as i32, y as i32, (kbd_r.x - chk_r.right()).max(1), (32.0 * s) as i32);
         self.ax.push(Node::new(STATUS_KEY, sr, Role::Text, status).live());
         y += 42.0 * s;
-        if !self.prtsc_offer {
-            let tip = "Tip: Windows 11 may reserve Print Screen for Snipping Tool. If taken, disable \"Use the Print Screen key to open screen capture\" in Windows settings.";
-            let th = widgets::draw_wrapped(pm, tip, pad, y, cw, 11.0 * s, false, t.subtext);
-            self.add_text(Rect::new(pad as i32, y as i32, cw as i32, th as i32), tip);
+        #[cfg(target_os = "macos")]
+        {
+            let granted = has_screen_permission();
+            let ch = 60.0 * s;
+            let cr = Rect::new(pad as i32, y as i32, cw as i32, ch as i32);
+            widgets::draw_card(pm, &t, cr, 10.0, s);
+            let title = if granted {
+                "Screen Recording permission: Granted"
+            } else {
+                "Screen Recording permission required"
+            };
+            let title_color = if granted { t.success } else { t.text };
+            text::draw(pm, title, pad + 16.0 * s, y + 11.0 * s, 13.0 * s, true, title_color, None);
+            let help = if granted {
+                "Snap It can capture your screen and windows. Default shortcuts: Ctrl+Shift+1/2/3/4."
+            } else {
+                "Enable Snap It in Privacy & Security → Screen Recording, then relaunch."
+            };
+            let help_max = if granted { cw - 32.0 * s } else { cw - 206.0 * s };
+            let help = widgets::ellipsize(help, 11.5 * s, false, help_max);
+            text::draw(pm, &help, pad + 16.0 * s, y + 34.0 * s, 11.5 * s, false, t.subtext, None);
+            if !granted {
+                let bw = (176.0 * s) as i32;
+                let bh = (32.0 * s) as i32;
+                let br = Rect::new((pad + cw - 16.0 * s) as i32 - bw, (y + (ch - bh as f32) / 2.0) as i32, bw, bh);
+                widgets::draw_button(
+                    pm,
+                    &t,
+                    br,
+                    "Open System Settings",
+                    None,
+                    BtnStyle::Secondary,
+                    self.hover == Some(Hit::ScreenRecordingSettings),
+                    false,
+                    s,
+                );
+                self.add(br, Hit::ScreenRecordingSettings, "Open System Settings", "Open Privacy & Security → Screen Recording");
+            }
             return;
         }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if !self.prtsc_offer {
+                let tip = "Tip: Windows 11 may reserve Print Screen for Snipping Tool. If taken, disable \"Use the Print Screen key to open screen capture\" in Windows settings.";
+                let th = widgets::draw_wrapped(pm, tip, pad, y, cw, 11.0 * s, false, t.subtext);
+                self.add_text(Rect::new(pad as i32, y as i32, cw as i32, th as i32), tip);
+                return;
+            }
 
-        // Windows currently gives Print Screen to its own screen capture: offer to switch it.
-        let ch = 56.0 * s;
-        let cr = Rect::new(pad as i32, y as i32, cw as i32, ch as i32);
-        widgets::draw_card(pm, &t, cr, 10.0, s);
-        let title = "Use Print Screen for Snap It";
-        text::draw(pm, title, pad + 16.0 * s, y + 10.0 * s, 13.5 * s, true, t.text, None);
-        if seen > 0 && PRTSC_SINCE > seen {
-            let tw = text::layout(title, 13.5 * s, true).width;
-            widgets::draw_badge(pm, &t, pad + 24.0 * s + tw, y + 9.0 * s, "NEW", true, s);
+            // Windows currently gives Print Screen to its own screen capture: offer to switch it.
+            let ch = 56.0 * s;
+            let cr = Rect::new(pad as i32, y as i32, cw as i32, ch as i32);
+            widgets::draw_card(pm, &t, cr, 10.0, s);
+            let title = "Use Print Screen for Snap It";
+            text::draw(pm, title, pad + 16.0 * s, y + 10.0 * s, 13.5 * s, true, t.text, None);
+            if seen > 0 && PRTSC_SINCE > seen {
+                let tw = text::layout(title, 13.5 * s, true).width;
+                widgets::draw_badge(pm, &t, pad + 24.0 * s + tw, y + 9.0 * s, "NEW", true, s);
+            }
+            let help = "Turns off Windows' Print Screen shortcut to Snipping Tool. Win+Shift+S still opens it.";
+            let help = widgets::ellipsize(help, 11.5 * s, false, cw - 90.0 * s);
+            text::draw(pm, &help, pad + 16.0 * s, y + 32.0 * s, 11.5 * s, false, t.subtext, None);
+            let tr = Rect::new((pad + cw - 56.0 * s) as i32, (y + (ch - 24.0 * s) / 2.0) as i32, (42.0 * s) as i32, (24.0 * s) as i32);
+            widgets::draw_toggle(pm, &t, tr, self.prtsc_take, self.hover == Some(Hit::Toggle(TOG_PRTSC)), s);
+            self.add(cr, Hit::Toggle(TOG_PRTSC), title, "Turns off Windows' Print Screen shortcut to Snipping Tool. Win+Shift+S still opens it.");
         }
-        let help = "Turns off Windows' Print Screen shortcut to Snipping Tool. Win+Shift+S still opens it.";
-        let help = widgets::ellipsize(help, 11.5 * s, false, cw - 90.0 * s);
-        text::draw(pm, &help, pad + 16.0 * s, y + 32.0 * s, 11.5 * s, false, t.subtext, None);
-        let tr = Rect::new((pad + cw - 56.0 * s) as i32, (y + (ch - 24.0 * s) / 2.0) as i32, (42.0 * s) as i32, (24.0 * s) as i32);
-        widgets::draw_toggle(pm, &t, tr, self.prtsc_take, self.hover == Some(Hit::Toggle(TOG_PRTSC)), s);
-        self.add(cr, Hit::Toggle(TOG_PRTSC), title, "Turns off Windows' Print Screen shortcut to Snipping Tool. Win+Shift+S still opens it.");
     }
 
     fn draw_step_features(&mut self, pm: &mut PixmapMut, pad: f32, cw: f32, mut y: f32) {
@@ -906,6 +1052,7 @@ impl WelcomeWin {
     }
 }
 
+#[cfg(windows)]
 impl Handler for WelcomeWin {
     fn snapshot(&self) -> Option<Pixmap> {
         self.bb.as_ref()?.to_pixmap()
@@ -1096,6 +1243,126 @@ impl Handler for WelcomeWin {
     }
 }
 
+#[cfg(target_os = "macos")]
+impl MacHandler for WelcomeWin {
+    fn snapshot(&self) -> Option<Pixmap> {
+        self.bb.as_ref()?.to_pixmap()
+    }
+
+    fn event(&mut self, w: &mut Win, ev: UiEvent) {
+        match ev {
+            UiEvent::Create | UiEvent::Show | UiEvent::Paint | UiEvent::Resize { .. } => {
+                self.client = w.client_size();
+                self.scale = w.dpi_scale();
+                self.render(w.handle.0);
+                if let Some(bb) = self.bb.as_ref() {
+                    w.present(bb);
+                }
+            }
+            UiEvent::ThemeChanged => {
+                self.theme = theme::current();
+                w.invalidate();
+            }
+            UiEvent::FocusLost => {
+                if self.focused_hk.is_some() {
+                    self.set_hk_focus(None);
+                    w.invalidate();
+                }
+            }
+            UiEvent::FocusGained => {
+                if let (None, Some(Hit::Hotkey(i))) = (self.focused_hk, self.ax.focus.and_then(decode)) {
+                    self.set_hk_focus(Some(i));
+                    w.invalidate();
+                }
+            }
+            UiEvent::MouseLeave => {
+                self.hover = None;
+                w.invalidate();
+            }
+            UiEvent::MouseMove { x, y, .. } => {
+                let h = self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h);
+                let dirty = h != self.hover;
+                self.hover = h;
+                let cur = if self.hover.is_some() { CursorKind::Hand } else { CursorKind::Arrow };
+                w.set_cursor(cur);
+                if dirty {
+                    w.invalidate();
+                }
+            }
+            UiEvent::MouseUp { button: MouseButton::Left, x, y, .. } => {
+                let hit = self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h);
+                self.focus(hit.map(key), false);
+                if let Some(h) = hit {
+                    self.activate(w, h);
+                }
+                w.invalidate();
+            }
+            UiEvent::KeyDown { key: k, vk, mods, .. } => {
+                let ctrl = mods.primary();
+                let shift = mods.shift;
+                let alt = mods.alt;
+                if vk == VK_TAB && !ctrl && !alt {
+                    let next = self.ax.next(shift);
+                    self.focus(next, true);
+                    w.invalidate();
+                    return;
+                }
+                if let Some(i) = self.focused_hk {
+                    if k == Key::Escape {
+                        self.set_hk_focus(None);
+                        w.invalidate();
+                        return;
+                    }
+                    if let Some(new_val) = widgets::handle_hotkey_msg(false, vk) {
+                        self.hotkeys[i] = new_val;
+                        w.invalidate();
+                    }
+                    return;
+                }
+                if alt {
+                    return;
+                }
+                let hit = self.ax.focus.and_then(decode);
+                match (vk, hit) {
+                    (VK_ESCAPE, _) => w.close(),
+                    (VK_SPACE | VK_RETURN, Some(h @ Hit::Hotkey(_))) => self.focus(Some(key(h)), true),
+                    (VK_SPACE, Some(h)) => {
+                        self.ax.ring = true;
+                        self.activate(w, h);
+                    }
+                    (VK_RETURN, Some(h @ (Hit::Back | Hit::Skip | Hit::CheckKeys | Hit::KeyboardSettings | Hit::ScreenRecordingSettings))) => {
+                        self.activate(w, h);
+                    }
+                    (VK_RETURN, _) => self.activate(w, Hit::Next),
+                    _ => {}
+                }
+                w.invalidate();
+            }
+            UiEvent::KeyUp { vk, .. } => {
+                if let Some(i) = self.focused_hk {
+                    if let Some(new_val) = widgets::handle_hotkey_msg(true, vk) {
+                        self.hotkeys[i] = new_val;
+                        w.invalidate();
+                    }
+                }
+            }
+            UiEvent::Command { id } => {
+                if id == ID_NEXT {
+                    self.next(w);
+                }
+            }
+            UiEvent::Close => {
+                widgets::resume_hotkeys();
+                if !self.finished && (is_first_run() || app::settings().setup_version < SETUP_VERSION) {
+                    app::update_settings(|s| s.setup_version = SETUP_VERSION);
+                }
+                OPEN.with(|o| o.set(0));
+            }
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1122,7 +1389,8 @@ mod tests {
         assert_eq!(aw.hotkey, "Shift+PrintScreen");
         assert!(aw.tasks.unwrap().pin);
         assert_eq!(find(Action::OpenHistory).unwrap().hotkey, "Ctrl+Alt+H");
-        assert_eq!(find(Action::RecordGif).unwrap().hotkey, "Ctrl+Alt+G");
+        let want_gif = if cfg!(target_os = "macos") { "Ctrl+Option+G" } else { "Ctrl+Alt+G" };
+        assert_eq!(find(Action::RecordGif).unwrap().hotkey, want_gif);
         assert!(find(Action::CaptureFullscreen).is_none());
 
         let out = apply_hotkeys(&old, &[(Action::CaptureRegion, String::new())]).unwrap();

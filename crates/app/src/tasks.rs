@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use snapit_gfx::io;
+#[cfg(windows)]
 use windows::Win32::Foundation::{LPARAM, WPARAM};
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::app::{self, Capture, Command, Finish};
@@ -14,6 +16,7 @@ use crate::naming::{self, Stamp, Vars};
 use crate::settings::Tasks;
 
 /// Posted by the save worker; `lparam` is a `Box<SaveResult>`.
+#[cfg(windows)]
 pub const WM_SAVED: u32 = WM_APP + 2;
 
 pub struct SaveResult {
@@ -29,7 +32,7 @@ pub fn finish(cap: Capture, how: Finish) {
     let s = app::settings();
     let tasks = match how {
         Finish::Tasks => s.tasks_for(cap.kind),
-        Finish::Copy => Tasks { copy: true, save: false, open_editor: false, pin: false, notify: false, sound: false },
+        Finish::Copy => Tasks { copy: true, save: false, open_editor: false, pin: false, notify: s.tasks_for(cap.kind).notify, sound: false },
         Finish::Save => Tasks { copy: false, save: true, open_editor: false, pin: false, notify: true, sound: false },
         Finish::Pin => Tasks { copy: false, save: false, open_editor: false, pin: true, notify: false, sound: false },
         Finish::Editor => Tasks { copy: false, save: false, open_editor: true, pin: false, notify: false, sound: false },
@@ -63,18 +66,24 @@ pub fn run(cap: Capture, tasks: Tasks) {
         let image = cap.image.clone();
         let kind = cap.kind.name();
         let notify = tasks.notify;
+        #[cfg(windows)]
         let hwnd = app::main_hwnd().0 as isize;
         std::thread::spawn(move || {
             let path = naming::unique_path(&dir, &name, fmt.ext());
             let result = io::save(&image, &path, fmt, q).map(|_| path);
-            let msg = Box::new(SaveResult { result, width: image.width(), height: image.height(), kind, copied, notify });
+            let msg = SaveResult { result, width: image.width(), height: image.height(), kind, copied, notify };
+            #[cfg(windows)]
             unsafe {
-                let raw = Box::into_raw(msg);
+                let raw = Box::into_raw(Box::new(msg));
                 let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
                 if PostMessageW(Some(h), WM_SAVED, WPARAM(0), LPARAM(raw as isize)).is_err() {
                     drop(Box::from_raw(raw));
                 }
             }
+            #[cfg(target_os = "macos")]
+            crate::ui::platform::mac::dispatch_to_main(move || on_saved(msg));
+            #[cfg(not(any(windows, target_os = "macos")))]
+            let _ = msg;
         });
     } else if tasks.notify && copied {
         app::post(Command::Notify { title: "Copied to clipboard".into(), body: format!("{} × {}", cap.image.width(), cap.image.height()) });

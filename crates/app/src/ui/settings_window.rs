@@ -7,10 +7,15 @@ use std::path::PathBuf;
 use snapit_gfx::effects::rounded_rect;
 use snapit_gfx::tiny_skia::{FillRule, Pixmap, PixmapMut, Stroke, Transform};
 use snapit_gfx::{text, Rect};
+#[cfg(windows)]
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+#[cfg(windows)]
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+#[cfg(windows)]
 use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, FOS_PICKFOLDERS, SIGDN_FILESYSPATH};
+#[cfg(windows)]
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, IsIconic, LoadCursorW, SetCursor, SetForegroundWindow, ShowWindow, HTCLIENT,
     IDC_ARROW, IDC_HAND, IDC_IBEAM, SW_RESTORE, SW_SHOW, WM_CHAR, WM_COMMAND, WM_DESTROY,
@@ -20,17 +25,33 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SYSKEYUP, WS_CAPTION, WS_MINIMIZEBOX, WS_SYSMENU, WINDOW_EX_STYLE,
 };
 
-use super::a11y::{Access, Action as AxAction, Node, Role};
+use super::a11y::{Access, Node, Role};
+#[cfg(windows)]
+use super::a11y::Action as AxAction;
 use super::chrome::Chrome;
 use super::icons::{self, Icon};
+#[cfg(windows)]
 use super::text_input::place_ime;
 use super::theme::{self, Theme as UiTheme};
 use super::widgets::{self, BtnStyle, TextInput};
 use super::a11y::vk::*;
+#[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
-use super::{backbuffer, Backbuffer, Handler, Win};
+#[cfg(windows)]
+use super::{backbuffer, Handler};
+use super::backbuffer::Backbuffer;
+use super::Win;
+#[cfg(target_os = "macos")]
+use super::event::{CursorKind, Key, MouseButton, UiEvent, WindowStyle};
+#[cfg(target_os = "macos")]
+use super::platform::mac::{self, MacHandler, WinHandle};
+#[cfg(windows)]
+type Owner = HWND;
+#[cfg(not(windows))]
+type Owner = isize;
 use crate::actions::Action;
 use crate::app::{self, Command};
+use crate::i18n::{self, Language};
 use crate::settings::{Settings, Theme as PrefTheme, ThemePreset, Workflow};
 use snapit_gfx::io::Format;
 
@@ -142,6 +163,7 @@ fn decode(k: u32) -> Option<Hit> {
 
 const SEG_COUNT: usize = 3;
 const THEME_OPTS: [&str; SEG_COUNT] = ["Follow Windows", "Light", "Dark"];
+const LANG_OPTS: [&str; SEG_COUNT] = ["System", "English", "Español"];
 const FORMAT_OPTS: [&str; SEG_COUNT] = ["PNG", "JPEG", "WebP (lossless)"];
 const PATTERN_HELP: &str = "%y %mo %d %h %mi %s %ms  date/time · %width %height · %title · %rnd";
 
@@ -156,6 +178,7 @@ const BTN_REPORT_BUG: u16 = 8;
 
 const SEG_FORMAT: u16 = 10;
 const SEG_THEME: u16 = 11;
+const SEG_LANGUAGE: u16 = 12;
 
 const TOG_CURSOR: u16 = 20;
 const TOG_QUICK: u16 = 21;
@@ -202,6 +225,7 @@ struct SettingsWin {
     jpeg_q: TextInput,
     theme_pref: usize,
     theme_preset: ThemePreset,
+    language_pref: usize,
     history_limit: TextInput,
 
     capture_cursor: bool,
@@ -239,15 +263,26 @@ struct SettingsWin {
 }
 
 pub fn open() {
-    let existing = OPEN.with(|o| o.get());
-    if existing != 0 {
-        unsafe {
-            let h = HWND(existing as *mut _);
-            let minimised = IsIconic(h).as_bool();
-            let _ = ShowWindow(h, if minimised { SW_RESTORE } else { SW_SHOW });
-            let _ = SetForegroundWindow(h);
+    #[cfg(windows)]
+    {
+        let existing = OPEN.with(|o| o.get());
+        if existing != 0 {
+            unsafe {
+                let h = HWND(existing as *mut _);
+                let minimised = IsIconic(h).as_bool();
+                let _ = ShowWindow(h, if minimised { SW_RESTORE } else { SW_SHOW });
+                let _ = SetForegroundWindow(h);
+            }
+            return;
         }
-        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let existing = OPEN.with(|o| o.get());
+        if existing != 0 {
+            mac::show(WinHandle(existing), true);
+            return;
+        }
     }
     let s = (*app::settings()).clone();
     let dir = s.save_dir.clone().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
@@ -261,6 +296,11 @@ pub fn open() {
         PrefTheme::Light => 1,
         PrefTheme::Dark => 2,
     };
+    let language_pref = match s.language {
+        Language::System => 0,
+        Language::En => 1,
+        Language::Es => 2,
+    };
     let hotkeys = HOTKEY_ACTIONS.iter().map(|a| s.hotkey_for(*a).unwrap_or_default()).collect();
 
     let mons = snapit_capture::monitors();
@@ -270,12 +310,13 @@ pub fn open() {
     let r = Rect::new(work.x + (work.w - w) / 2, work.y + (work.h - h) / 2, w, h.min(work.h));
 
     let sw = SettingsWin {
-        save_dir: TextInput::new(dir, "Default (Pictures\\Snap It)", false, false),
+        save_dir: TextInput::new(dir, i18n::t(if cfg!(target_os = "macos") { "Default (Pictures/Snap It)" } else { "Default (Pictures\\Snap It)" }), false, false),
         pattern: TextInput::new(s.filename_pattern.clone(), "%y-%mo-%d_%h-%mi-%s", false, false),
         format,
         jpeg_q: TextInput::new(s.jpeg_quality.to_string(), "90", true, false),
         theme_pref,
         theme_preset: s.theme_preset,
+        language_pref,
         history_limit: TextInput::new(s.history_limit.to_string(), "500", true, false),
         capture_cursor: s.capture_cursor,
         delay: TextInput::new(s.capture_delay_ms.to_string(), "0", true, false),
@@ -321,14 +362,34 @@ pub fn open() {
         ax: Access::default(),
     };
 
-    let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    match super::create("SnapItSettings", WINDOW_EX_STYLE(0), style, "Snap It Settings", r, None, Box::new(sw)) {
-        Ok(hwnd) => {
-            Chrome::init(hwnd);
-            OPEN.with(|o| o.set(hwnd.0 as isize));
-            super::show(hwnd, true);
+    #[cfg(windows)]
+    {
+        let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        match super::create("SnapItSettings", WINDOW_EX_STYLE(0), style, i18n::t("Snap It Settings"), r, None, Box::new(sw)) {
+            Ok(hwnd) => {
+                Chrome::init(hwnd);
+                OPEN.with(|o| o.set(hwnd.0 as isize));
+                super::show(hwnd, true);
+            }
+            Err(e) => crate::log(&format!("settings: {e}")),
         }
-        Err(e) => crate::log(&format!("settings: {e}")),
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let style = WindowStyle {
+            class: "SnapItSettings",
+            title: i18n::t("Snap It Settings").into(),
+            rect: r,
+            resizable: true,
+            ..Default::default()
+        };
+        match mac::create_window(style, Box::new(sw)) {
+            Ok(h) => {
+                OPEN.with(|o| o.set(h.0));
+                mac::show(h, true);
+            }
+            Err(e) => crate::log(&format!("settings: {e}")),
+        }
     }
 }
 
@@ -377,7 +438,8 @@ impl SettingsWin {
         })
     }
 
-    fn browse(&mut self, hwnd: HWND) {
+    #[cfg(windows)]
+    fn browse(&mut self, hwnd: Owner) {
         unsafe {
             let Ok(dlg) = CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) else { return };
             if let Ok(opts) = dlg.GetOptions() {
@@ -396,6 +458,13 @@ impl SettingsWin {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn browse(&mut self, hwnd: Owner) {
+        if let Some(p) = super::dialogs::pick_folder(Some(hwnd)) {
+            self.save_dir.set(p.to_string_lossy().into_owned());
+        }
+    }
+
     fn parse_num(ti: &TextInput, default: u32, lo: u32, hi: u32) -> u32 {
         ti.value.trim().parse().unwrap_or(default).clamp(lo, hi)
     }
@@ -411,6 +480,7 @@ impl SettingsWin {
         s.jpeg_quality = Self::parse_num(&self.jpeg_q, 90, 1, 100) as u8;
         s.theme = [PrefTheme::System, PrefTheme::Light, PrefTheme::Dark][self.theme_pref.min(2)];
         s.theme_preset = self.theme_preset;
+        s.language = [Language::System, Language::En, Language::Es][self.language_pref.min(2)];
         s.history_limit = Self::parse_num(&self.history_limit, 500, 10, 100_000) as usize;
 
         s.capture_cursor = self.capture_cursor;
@@ -481,40 +551,62 @@ impl SettingsWin {
         Ok(s)
     }
 
+    #[cfg(windows)]
+    fn owner(w: &Win) -> Owner { w.hwnd }
+    #[cfg(not(windows))]
+    fn owner(w: &Win) -> Owner { w.handle.0 }
+
     fn save(&mut self, w: &mut Win) {
+        let owner = Self::owner(w);
         match self.collect() {
             Ok(next) => {
                 let prev = app::settings();
                 let errors = crate::integration::apply(&prev.integration, &next.integration);
                 if let Err(e) = next.save() {
-                    super::dialogs::info(Some(w.hwnd), "Snap It", &format!("Could not save settings.\n{e}"));
+                    super::dialogs::info(Some(owner), "Snap It", &format!("Could not save settings.\n{e}"));
                     return;
                 }
                 let theme_changed = prev.theme != next.theme || prev.theme_preset != next.theme_preset;
+                let lang_changed = prev.language != next.language;
+                let new_lang = next.language;
                 app::with(|st| st.settings = std::rc::Rc::new(next));
+                i18n::set(new_lang);
+                #[cfg(target_os = "macos")]
+                if lang_changed {
+                    crate::tray::rebuild_menu();
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = lang_changed;
                 app::post(Command::ReloadSettings);
                 // The saved setting now matches the preview; re-theme against it.
                 if theme::end_preview() || theme_changed {
                     super::broadcast_theme();
                 }
                 if !errors.is_empty() {
-                    super::dialogs::info(Some(w.hwnd), "Snap It", &errors.join("\n"));
+                    super::dialogs::info(Some(owner), "Snap It", &errors.join("\n"));
                 }
                 w.close();
             }
-            Err(e) => super::dialogs::info(Some(w.hwnd), "Snap It", &e),
+            Err(e) => super::dialogs::info(Some(owner), "Snap It", &e),
         }
     }
 
     // ---------- Rendering ----------
 
-    fn render(&mut self, hwnd: HWND) {
-        let mut rc = RECT::default();
-        unsafe {
-            let _ = GetClientRect(hwnd, &mut rc);
+    fn render(&mut self, hwnd: Owner) {
+        #[cfg(windows)]
+        {
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut rc);
+            }
+            self.client = (rc.right.max(1), rc.bottom.max(1));
+            self.scale = super::dpi_scale(hwnd);
         }
-        self.client = (rc.right.max(1), rc.bottom.max(1));
-        self.scale = super::dpi_scale(hwnd);
+        #[cfg(target_os = "macos")]
+        {
+            self.scale = super::dpi_scale(WinHandle(hwnd));
+        }
         Backbuffer::ensure(&mut self.bb, self.client.0 as u32, self.client.1 as u32);
         let Some(mut bb) = self.bb.take() else { return };
         self.hits.clear();
@@ -560,11 +652,12 @@ impl SettingsWin {
                 let fg = if active || hovered { t.text } else { t.subtext };
                 let ic = if active { t.accent } else { fg };
                 let isz = 16.0 * s;
+                let label = i18n::t(name);
                 icons::draw(&mut pm, *icon, nr.x as f32 + 12.0 * s, nr.y as f32 + (nr.h as f32 - isz) / 2.0, isz, ic);
-                let l = text::layout(name, 13.0 * s, active);
-                text::draw(&mut pm, name, nr.x as f32 + 36.0 * s, nr.y as f32 + (nr.h as f32 - l.height) / 2.0, 13.0 * s, active, fg, None);
+                let l = text::layout(label, 13.0 * s, active);
+                text::draw(&mut pm, label, nr.x as f32 + 36.0 * s, nr.y as f32 + (nr.h as f32 - l.height) / 2.0, 13.0 * s, active, fg, None);
                 self.hits.push((nr, Hit::Nav(i)));
-                nav_nodes.push(self.describe(Hit::Nav(i), nr, name));
+                nav_nodes.push(self.describe(Hit::Nav(i), nr, label));
                 ny += 42.0 * s;
             }
             // Tab order: the page list first, then the page, then the footer.
@@ -572,7 +665,7 @@ impl SettingsWin {
 
             // Bottom sidebar action: Run setup wizard.
             let wiz_r = Rect::new((12.0 * s) as i32, self.client.1 - (46.0 * s) as i32, sw - (24.0 * s) as i32, (34.0 * s) as i32);
-            widgets::draw_button(&mut pm, &t, wiz_r, "Setup wizard…", None, BtnStyle::Ghost, self.hover == Some(Hit::Btn(BTN_WELCOME)), false, s);
+            widgets::draw_button(&mut pm, &t, wiz_r, i18n::t("Setup wizard…"), None, BtnStyle::Ghost, self.hover == Some(Hit::Btn(BTN_WELCOME)), false, s);
 
             // 3. Sticky footer bar on the content side.
             let fh = self.footer_h();
@@ -587,16 +680,16 @@ impl SettingsWin {
             let by = fy + (fh - bh) / 2;
             let save_r = Rect::new(self.client.0 - (20.0 * s) as i32 - bw, by, bw, bh);
             let cancel_r = Rect::new(save_r.x - (10.0 * s) as i32 - bw, by, bw, bh);
-            widgets::draw_button(&mut pm, &t, cancel_r, "Cancel", None, BtnStyle::Secondary, self.hover == Some(Hit::Btn(BTN_CANCEL)), false, s);
-            widgets::draw_button(&mut pm, &t, save_r, "Save", None, BtnStyle::Primary, self.hover == Some(Hit::Btn(BTN_SAVE)), false, s);
+            widgets::draw_button(&mut pm, &t, cancel_r, i18n::t("Cancel"), None, BtnStyle::Secondary, self.hover == Some(Hit::Btn(BTN_CANCEL)), false, s);
+            widgets::draw_button(&mut pm, &t, save_r, i18n::t("Save"), None, BtnStyle::Primary, self.hover == Some(Hit::Btn(BTN_SAVE)), false, s);
             let whole = Rect::new(0, 0, self.client.0, self.client.1);
-            self.add(whole, cancel_r, Hit::Btn(BTN_CANCEL), "Cancel", "Close without saving (Esc)");
-            self.add(whole, save_r, Hit::Btn(BTN_SAVE), "Save", "Save and close (Enter)");
-            self.add(whole, wiz_r, Hit::Btn(BTN_WELCOME), "Setup wizard", "Run the first-launch setup again");
+            self.add(whole, cancel_r, Hit::Btn(BTN_CANCEL), i18n::t("Cancel"), i18n::t("Close without saving (Esc)"));
+            self.add(whole, save_r, Hit::Btn(BTN_SAVE), i18n::t("Save"), i18n::t("Save and close (Enter)"));
+            self.add(whole, wiz_r, Hit::Btn(BTN_WELCOME), i18n::t("Setup wizard"), i18n::t("Run the first-launch setup again"));
 
             // 4. Integrated custom titlebar (drawn last so scrolled content stays underneath).
             let ver = concat!("v", env!("CARGO_PKG_VERSION"));
-            self.chrome.draw(&mut pm, &t, hwnd, self.client.0, s, "Snap It Settings", Some(ver), None);
+            self.chrome.draw(&mut pm, &t, hwnd, self.client.0, s, i18n::t("Snap It Settings"), Some(ver), None);
             let chrome_nodes = self.chrome.a11y_nodes(hwnd, self.client.0, s);
             self.ax.nodes.extend(chrome_nodes);
 
@@ -619,7 +712,7 @@ impl SettingsWin {
 
         // Page title header.
         let (title, _) = TABS[self.tab];
-        text::draw(pm, title, x0, y, 20.0 * s, true, t.text, None);
+        text::draw(pm, i18n::t(title), x0, y, 20.0 * s, true, t.text, None);
         y += 34.0 * s;
 
         match self.tab {
@@ -657,7 +750,13 @@ impl SettingsWin {
             Hit::Nav(i) => single_stop(Node::new(k, r, Role::TabItem, name).checked(self.tab == i), self.tab == i),
             Hit::Toggle(id) => Node::new(k, r, Role::CheckBox, name).checked(self.toggle_field(id).is_some_and(|b| *b)),
             Hit::Seg(g, i) => {
-                let sel = if g == SEG_THEME { self.theme_pref } else { self.format };
+                let sel = if g == SEG_THEME {
+                    self.theme_pref
+                } else if g == SEG_LANGUAGE {
+                    self.language_pref
+                } else {
+                    self.format
+                };
                 single_stop(Node::new(k, r, Role::RadioButton, name).checked(sel == i), sel == i)
             }
             Hit::Preset(p) => {
@@ -669,7 +768,7 @@ impl SettingsWin {
                 Node::new(k, r, Role::Edit, name).value(v)
             }
             Hit::Hotkey(i) => {
-                let v = if self.hotkeys[i].trim().is_empty() { "Not set".to_string() } else { self.hotkeys[i].clone() };
+                let v = if self.hotkeys[i].trim().is_empty() { i18n::t("Not set").to_string() } else { self.hotkeys[i].clone() };
                 Node::new(k, r, Role::Hotkey, name).value(v)
             }
             Hit::Btn(_) => Node::new(k, r, Role::Button, name),
@@ -768,6 +867,19 @@ impl SettingsWin {
         let ix = x0 + pad;
         let iw = cw - pad * 2.0;
 
+        // Card 0: Language
+        let c0_h = 78.0 * s;
+        widgets::draw_card(pm, &t, Rect::new(x0 as i32, *y as i32, cw as i32, c0_h as i32), 10.0, s);
+        text::draw(pm, i18n::t("Language"), ix, *y + 12.0 * s, 12.0 * s, true, t.subtext, None);
+        let lang_r = Rect::new(ix as i32, (*y + 32.0 * s) as i32, iw as i32, (32.0 * s) as i32);
+        let hov_l = match self.hover { Some(Hit::Seg(SEG_LANGUAGE, i)) => Some(i), _ => None };
+        let lang_opts = [i18n::t(LANG_OPTS[0]), i18n::t(LANG_OPTS[1]), i18n::t(LANG_OPTS[2])];
+        widgets::draw_segmented(pm, &t, lang_r, &lang_opts, self.language_pref, hov_l, s);
+        for (i, sr) in widgets::segmented_rects(lang_r, 3, s).into_iter().enumerate() {
+            self.add(cr, sr, Hit::Seg(SEG_LANGUAGE, i), lang_opts[i], i18n::t("Language"));
+        }
+        *y += c0_h + 14.0 * s;
+
         // Card 1: Appearance (Mode + 11-theme live-preview gallery)
         let rows = theme::PRESETS.len().div_ceil(2);
         let tile_h = 52.0 * s;
@@ -775,15 +887,16 @@ impl SettingsWin {
         let grid_h = rows as f32 * tile_h + (rows.saturating_sub(1)) as f32 * tile_gap;
         let c1_h = 92.0 * s + grid_h + 14.0 * s;
         widgets::draw_card(pm, &t, Rect::new(x0 as i32, *y as i32, cw as i32, c1_h as i32), 10.0, s);
-        text::draw(pm, "Appearance", ix, *y + 12.0 * s, 12.0 * s, true, t.subtext, None);
+        text::draw(pm, i18n::t("Appearance"), ix, *y + 12.0 * s, 12.0 * s, true, t.subtext, None);
         let seg_r = Rect::new(ix as i32, (*y + 32.0 * s) as i32, iw as i32, (32.0 * s) as i32);
         let hov_t = match self.hover { Some(Hit::Seg(SEG_THEME, i)) => Some(i), _ => None };
-        widgets::draw_segmented(pm, &t, seg_r, &THEME_OPTS, self.theme_pref, hov_t, s);
+        let theme_opts = [i18n::t(THEME_OPTS[0]), i18n::t(THEME_OPTS[1]), i18n::t(THEME_OPTS[2])];
+        widgets::draw_segmented(pm, &t, seg_r, &theme_opts, self.theme_pref, hov_t, s);
         for (i, sr) in widgets::segmented_rects(seg_r, 3, s).into_iter().enumerate() {
-            self.add(cr, sr, Hit::Seg(SEG_THEME, i), THEME_OPTS[i], "Appearance");
+            self.add(cr, sr, Hit::Seg(SEG_THEME, i), theme_opts[i], i18n::t("Appearance"));
         }
 
-        text::draw(pm, "Theme gallery (click to live-preview)", ix, *y + 72.0 * s, 11.5 * s, false, t.subtext, None);
+        text::draw(pm, i18n::t("Theme gallery (click to live-preview)"), ix, *y + 72.0 * s, 11.5 * s, false, t.subtext, None);
         let gy = *y + 92.0 * s;
         let tile_w = (iw - tile_gap) / 2.0;
         let id = Transform::identity();
@@ -841,59 +954,60 @@ impl SettingsWin {
         let c2_h = 200.0 * s;
         widgets::draw_card(pm, &t, Rect::new(x0 as i32, *y as i32, cw as i32, c2_h as i32), 10.0, s);
         let mut cy = *y + 14.0 * s;
-        text::draw(pm, "Save screenshots to", ix, cy, 12.5 * s, true, t.text, None);
+        text::draw(pm, i18n::t("Save screenshots to"), ix, cy, 12.5 * s, true, t.text, None);
         cy += 20.0 * s;
         let browse_w = (88.0 * s) as i32;
         let dir_r = Rect::new(ix as i32, cy as i32, iw as i32 - browse_w - (8.0 * s) as i32, (32.0 * s) as i32);
         let browse_r = Rect::new(dir_r.right() + (8.0 * s) as i32, cy as i32, browse_w, (32.0 * s) as i32);
         self.save_dir.draw(pm, &t, dir_r, self.focused == Some(Field::SaveDir), self.hover == Some(Hit::Text(Field::SaveDir)), s);
-        widgets::draw_button(pm, &t, browse_r, "Browse…", None, BtnStyle::Secondary, self.hover == Some(Hit::Btn(BTN_BROWSE)), false, s);
+        widgets::draw_button(pm, &t, browse_r, i18n::t("Browse…"), None, BtnStyle::Secondary, self.hover == Some(Hit::Btn(BTN_BROWSE)), false, s);
         let def_hint = format!("Empty = {}", crate::paths::default_save_dir().display());
-        self.add(cr, dir_r, Hit::Text(Field::SaveDir), "Save screenshots to", &def_hint);
-        self.add(cr, browse_r, Hit::Btn(BTN_BROWSE), "Browse for the screenshots folder", "");
+        self.add(cr, dir_r, Hit::Text(Field::SaveDir), i18n::t("Save screenshots to"), &def_hint);
+        self.add(cr, browse_r, Hit::Btn(BTN_BROWSE), i18n::t("Browse for the screenshots folder"), "");
         cy += 38.0 * s;
         text::draw(pm, &widgets::ellipsize(&def_hint, 11.5 * s, false, iw), ix, cy, 11.5 * s, false, t.subtext, None);
         cy += 24.0 * s;
 
-        text::draw(pm, "File name pattern", ix, cy, 12.5 * s, true, t.text, None);
+        text::draw(pm, i18n::t("File name pattern"), ix, cy, 12.5 * s, true, t.text, None);
         cy += 20.0 * s;
         let pat_r = Rect::new(ix as i32, cy as i32, iw as i32, (32.0 * s) as i32);
         self.pattern.draw(pm, &t, pat_r, self.focused == Some(Field::Pattern), self.hover == Some(Hit::Text(Field::Pattern)), s);
-        self.add(cr, pat_r, Hit::Text(Field::Pattern), "File name pattern", PATTERN_HELP);
+        self.add(cr, pat_r, Hit::Text(Field::Pattern), i18n::t("File name pattern"), i18n::t(PATTERN_HELP));
         cy += 38.0 * s;
-        text::draw(pm, PATTERN_HELP, ix, cy, 11.0 * s, false, t.subtext, None);
+        text::draw(pm, i18n::t(PATTERN_HELP), ix, cy, 11.0 * s, false, t.subtext, None);
         *y += c2_h + 14.0 * s;
 
         // Card 3: Format & History
         let c3_h = 148.0 * s;
         widgets::draw_card(pm, &t, Rect::new(x0 as i32, *y as i32, cw as i32, c3_h as i32), 10.0, s);
         let mut cy = *y + 14.0 * s;
-        text::draw(pm, "Image format", ix, cy, 12.5 * s, true, t.text, None);
+        text::draw(pm, i18n::t("Image format"), ix, cy, 12.5 * s, true, t.text, None);
         cy += 20.0 * s;
         let fmt_r = Rect::new(ix as i32, cy as i32, iw as i32, (32.0 * s) as i32);
         let hov_f = match self.hover { Some(Hit::Seg(SEG_FORMAT, i)) => Some(i), _ => None };
-        widgets::draw_segmented(pm, &t, fmt_r, &FORMAT_OPTS, self.format, hov_f, s);
+        let fmt_opts = [i18n::t(FORMAT_OPTS[0]), i18n::t(FORMAT_OPTS[1]), i18n::t(FORMAT_OPTS[2])];
+        widgets::draw_segmented(pm, &t, fmt_r, &fmt_opts, self.format, hov_f, s);
         for (i, sr) in widgets::segmented_rects(fmt_r, 3, s).into_iter().enumerate() {
-            self.add(cr, sr, Hit::Seg(SEG_FORMAT, i), FORMAT_OPTS[i], "Image format");
+            self.add(cr, sr, Hit::Seg(SEG_FORMAT, i), fmt_opts[i], i18n::t("Image format"));
         }
         cy += 46.0 * s;
         let half = (iw - 16.0 * s) / 2.0;
-        text::draw(pm, "JPEG quality (1–100)", ix, cy, 12.5 * s, false, t.text, None);
+        text::draw(pm, i18n::t("JPEG quality (1–100)"), ix, cy, 12.5 * s, false, t.text, None);
         let jq_r = Rect::new((ix + half - 76.0 * s) as i32, (cy - 5.0 * s) as i32, (76.0 * s) as i32, (30.0 * s) as i32);
         self.jpeg_q.draw(pm, &t, jq_r, self.focused == Some(Field::JpegQ), self.hover == Some(Hit::Text(Field::JpegQ)), s);
-        self.add(cr, jq_r, Hit::Text(Field::JpegQ), "JPEG quality (1 to 100)", "");
+        self.add(cr, jq_r, Hit::Text(Field::JpegQ), i18n::t("JPEG quality (1 to 100)"), "");
 
         let rx = ix + half + 16.0 * s;
-        text::draw(pm, "History entries", rx, cy, 12.5 * s, false, t.text, None);
+        text::draw(pm, i18n::t("History entries"), rx, cy, 12.5 * s, false, t.text, None);
         let hl_r = Rect::new((ix + iw - 86.0 * s) as i32, (cy - 5.0 * s) as i32, (86.0 * s) as i32, (30.0 * s) as i32);
         self.history_limit.draw(pm, &t, hl_r, self.focused == Some(Field::History), self.hover == Some(Hit::Text(Field::History)), s);
-        self.add(cr, hl_r, Hit::Text(Field::History), "History entries", "");
+        self.add(cr, hl_r, Hit::Text(Field::History), i18n::t("History entries"), "");
         *y += c3_h + 14.0 * s;
 
         let mode = if crate::paths::portable() {
-            "Portable mode: settings are stored next to snapit.exe."
+            i18n::t("Portable mode: settings are stored next to snapit.exe.")
         } else {
-            "Settings are stored in %APPDATA%\\SnapIt. Add a file named \"portable\" next to snapit.exe for portable mode."
+            i18n::t("Settings are stored in %APPDATA%\\SnapIt. Add a file named \"portable\" next to snapit.exe for portable mode.")
         };
         let mh = widgets::draw_wrapped(pm, mode, x0 + 4.0 * s, *y, cw - 8.0 * s, 11.5 * s, false, t.subtext);
         *y += mh + 10.0 * s;
@@ -910,32 +1024,32 @@ impl SettingsWin {
         let c1_h = 104.0 * s;
         widgets::draw_card(pm, &t, Rect::new(x0 as i32, *y as i32, cw as i32, c1_h as i32), 10.0, s);
         let mut cy = *y + 16.0 * s;
-        self.draw_toggle_row(pm, cr, ix, iw, &mut cy, TOG_CURSOR, "Include mouse pointer in screenshots", None, self.capture_cursor);
+        self.draw_toggle_row(pm, cr, ix, iw, &mut cy, TOG_CURSOR, i18n::t("Include mouse pointer in screenshots"), None, self.capture_cursor);
         cy += 6.0 * s;
-        text::draw(pm, "Delay before capture (ms)", ix, cy, 13.0 * s, false, t.text, None);
+        text::draw(pm, i18n::t("Delay before capture (ms)"), ix, cy, 13.0 * s, false, t.text, None);
         let dr = Rect::new((ix + iw - 90.0 * s) as i32, (cy - 5.0 * s) as i32, (90.0 * s) as i32, (30.0 * s) as i32);
         self.delay.draw(pm, &t, dr, self.focused == Some(Field::Delay), self.hover == Some(Hit::Text(Field::Delay)), s);
-        self.add(cr, dr, Hit::Text(Field::Delay), "Delay before capture, in milliseconds", "Applies to fullscreen, monitor, active window and last region.");
-        text::draw(pm, "Applies to fullscreen, monitor, active window and last region.", ix, cy + 22.0 * s, 11.0 * s, false, t.subtext, None);
+        self.add(cr, dr, Hit::Text(Field::Delay), i18n::t("Delay before capture, in milliseconds"), i18n::t("Applies to fullscreen, monitor, active window and last region."));
+        text::draw(pm, i18n::t("Applies to fullscreen, monitor, active window and last region."), ix, cy + 22.0 * s, 11.0 * s, false, t.subtext, None);
         *y += c1_h + 14.0 * s;
 
         // Card 2: Region selection
         let c2_h = 266.0 * s;
         widgets::draw_card(pm, &t, Rect::new(x0 as i32, *y as i32, cw as i32, c2_h as i32), 10.0, s);
         let mut cy = *y + 14.0 * s;
-        text::draw(pm, "Region selection", ix, cy, 12.0 * s, true, t.subtext, None);
+        text::draw(pm, i18n::t("Region selection"), ix, cy, 12.0 * s, true, t.subtext, None);
         cy += 24.0 * s;
-        self.draw_toggle_row(pm, cr, ix, iw, &mut cy, TOG_QUICK, "Show quick-annotate toolbar after selecting", None, self.quick_annotate);
-        self.draw_toggle_row(pm, cr, ix, iw, &mut cy, TOG_DETECT_WIN, "Snap to windows under the cursor", None, self.detect_windows);
-        self.draw_toggle_row(pm, cr, ix, iw, &mut cy, TOG_DETECT_CTL, "Snap to controls inside windows", None, self.detect_controls);
-        self.draw_toggle_row(pm, cr, ix, iw, &mut cy, TOG_UIA, "Use UI Automation for modern apps (browsers, VS Code…)", None, self.uia_controls);
-        self.draw_toggle_row(pm, cr, ix, iw, &mut cy, TOG_MAGNIFIER, "Show pixel magnifier loupe", None, self.magnifier);
-        self.draw_toggle_row(pm, cr, ix, iw, &mut cy, TOG_CROSSHAIR, "Show full-screen crosshair guides", None, self.crosshair);
+        self.draw_toggle_row(pm, cr, ix, iw, &mut cy, TOG_QUICK, i18n::t("Show quick-annotate toolbar after selecting"), None, self.quick_annotate);
+        self.draw_toggle_row(pm, cr, ix, iw, &mut cy, TOG_DETECT_WIN, i18n::t("Snap to windows under the cursor"), None, self.detect_windows);
+        self.draw_toggle_row(pm, cr, ix, iw, &mut cy, TOG_DETECT_CTL, i18n::t("Snap to controls inside windows"), None, self.detect_controls);
+        self.draw_toggle_row(pm, cr, ix, iw, &mut cy, TOG_UIA, i18n::t("Use UI Automation for modern apps (browsers, VS Code…)"), None, self.uia_controls);
+        self.draw_toggle_row(pm, cr, ix, iw, &mut cy, TOG_MAGNIFIER, i18n::t("Show pixel magnifier loupe"), None, self.magnifier);
+        self.draw_toggle_row(pm, cr, ix, iw, &mut cy, TOG_CROSSHAIR, i18n::t("Show full-screen crosshair guides"), None, self.crosshair);
         cy += 6.0 * s;
-        text::draw(pm, "Backdrop dim opacity (0–230)", ix, cy, 13.0 * s, false, t.text, None);
+        text::draw(pm, i18n::t("Backdrop dim opacity (0–230)"), ix, cy, 13.0 * s, false, t.text, None);
         let dim_r = Rect::new((ix + iw - 90.0 * s) as i32, (cy - 5.0 * s) as i32, (90.0 * s) as i32, (30.0 * s) as i32);
         self.dim.draw(pm, &t, dim_r, self.focused == Some(Field::Dim), self.hover == Some(Hit::Text(Field::Dim)), s);
-        self.add(cr, dim_r, Hit::Text(Field::Dim), "Backdrop dim opacity (0 to 230)", "");
+        self.add(cr, dim_r, Hit::Text(Field::Dim), i18n::t("Backdrop dim opacity (0 to 230)"), "");
         *y += c2_h + 14.0 * s;
 
         // Card 3: Scrolling
@@ -949,8 +1063,8 @@ impl SettingsWin {
             iw,
             &mut cy,
             TOG_SCROLLING,
-            "Enable scrolling capture",
-            Some("Sends mouse-wheel input to the selected window to stitch long pages."),
+            i18n::t("Enable scrolling capture"),
+            Some(i18n::t("Sends mouse-wheel input to the selected window to stitch long pages.")),
             self.scrolling_capture,
         );
         *y += c3_h + 14.0 * s;
@@ -966,8 +1080,8 @@ impl SettingsWin {
             iw,
             &mut cy,
             TOG_DEV,
-            "Developer mode",
-            Some("F9 while selecting a region saves what snapping sees, to a \"debug\" folder in your save folder."),
+            i18n::t("Developer mode"),
+            Some(i18n::t("F9 while selecting a region saves what snapping sees, to a \"debug\" folder in your save folder.")),
             self.developer_mode,
         );
         *y += c4_h + 14.0 * s;
@@ -982,7 +1096,7 @@ impl SettingsWin {
 
         let desc_h = widgets::draw_wrapped(
             pm,
-            "Choose what runs automatically when you finish a capture (pressing Enter in the overlay, or any instant capture):",
+            i18n::t("Choose what runs automatically when you finish a capture (pressing Enter in the overlay, or any instant capture):"),
             x0,
             *y,
             cw,
@@ -995,15 +1109,15 @@ impl SettingsWin {
         let card_h = 212.0 * s;
         widgets::draw_card(pm, &t, Rect::new(x0 as i32, *y as i32, cw as i32, card_h as i32), 10.0, s);
         let mut cy = *y + 16.0 * s;
-        self.draw_toggle_row(pm, cr, ix, iw, &mut cy, TOG_T_COPY, "Copy image to the clipboard", None, self.t_copy);
-        self.draw_toggle_row(pm, cr, ix, iw, &mut cy, TOG_T_SAVE, "Save image to the screenshots folder", None, self.t_save);
-        self.draw_toggle_row(pm, cr, ix, iw, &mut cy, TOG_T_EDITOR, "Open in the Snap It editor", None, self.t_editor);
-        self.draw_toggle_row(pm, cr, ix, iw, &mut cy, TOG_T_PIN, "Pin above other windows", None, self.t_pin);
-        self.draw_toggle_row(pm, cr, ix, iw, &mut cy, TOG_T_NOTIFY, "Show a notification", None, self.t_notify);
-        self.draw_toggle_row(pm, cr, ix, iw, &mut cy, TOG_T_SOUND, "Play the capture shutter sound", None, self.t_sound);
+        self.draw_toggle_row(pm, cr, ix, iw, &mut cy, TOG_T_COPY, i18n::t("Copy image to the clipboard"), None, self.t_copy);
+        self.draw_toggle_row(pm, cr, ix, iw, &mut cy, TOG_T_SAVE, i18n::t("Save image to the screenshots folder"), None, self.t_save);
+        self.draw_toggle_row(pm, cr, ix, iw, &mut cy, TOG_T_EDITOR, i18n::t("Open in the Snap It editor"), None, self.t_editor);
+        self.draw_toggle_row(pm, cr, ix, iw, &mut cy, TOG_T_PIN, i18n::t("Pin above other windows"), None, self.t_pin);
+        self.draw_toggle_row(pm, cr, ix, iw, &mut cy, TOG_T_NOTIFY, i18n::t("Show a notification"), None, self.t_notify);
+        self.draw_toggle_row(pm, cr, ix, iw, &mut cy, TOG_T_SOUND, i18n::t("Play the capture shutter sound"), None, self.t_sound);
         *y += card_h + 14.0 * s;
 
-        text::draw(pm, "Per-hotkey task chains can also be customised in settings.toml under [[workflows]].", x0 + 4.0 * s, *y, 11.5 * s, false, t.subtext, None);
+        text::draw(pm, i18n::t("Per-hotkey task chains can also be customised in settings.toml under [[workflows]]."), x0 + 4.0 * s, *y, 11.5 * s, false, t.subtext, None);
         *y += 24.0 * s;
     }
 
@@ -1016,7 +1130,7 @@ impl SettingsWin {
 
         let dh = widgets::draw_wrapped(
             pm,
-            "Click any field and press your desired key combination (e.g. Ctrl+Shift+PrintScreen). Press Backspace or Delete to clear.",
+            i18n::t("Click any field and press your desired key combination (e.g. Ctrl+Shift+PrintScreen). Press Backspace or Delete to clear."),
             x0,
             *y,
             cw,
@@ -1035,10 +1149,10 @@ impl SettingsWin {
                 widgets::draw_divider(pm, &t, ix, ix + iw, cy - 2.0 * s);
             }
             let label = match a {
-                Action::OpenEditor => "Open image editor",
-                Action::OpenHistory => "Open history",
-                Action::OpenSettings => "Open settings",
-                _ => a.label().trim_end_matches('…'),
+                Action::OpenEditor => i18n::t("Open image editor"),
+                Action::OpenHistory => i18n::t("Open history"),
+                Action::OpenSettings => i18n::t("Open settings"),
+                _ => i18n::t(a.label()).trim_end_matches('…'),
             };
             text::draw(pm, label, ix, cy + 8.0 * s, 13.0 * s, false, t.text, None);
             let fw = (224.0 * s) as i32;
@@ -1052,7 +1166,7 @@ impl SettingsWin {
                 self.hover == Some(Hit::Hotkey(i)),
                 s,
             );
-            self.add(cr, fr, Hit::Hotkey(i), &format!("{label} hotkey"), "Press a key combination to set it. Backspace or Delete clears it.");
+            self.add(cr, fr, Hit::Hotkey(i), &format!("{label} hotkey"), i18n::t("Press a key combination to set it. Backspace or Delete clears it."));
             cy += row_h;
         }
         *y += card_h + 14.0 * s;
@@ -1074,6 +1188,7 @@ impl SettingsWin {
             ("GIF frames per second (2–30)", Field::GifFps),
             ("GIF maximum length (seconds)", Field::GifMax),
         ] {
+            let lbl = i18n::t(lbl);
             text::draw(pm, lbl, ix, cy + 4.0 * s, 13.0 * s, false, t.text, None);
             let fr = Rect::new((ix + iw - 96.0 * s) as i32, cy as i32, (96.0 * s) as i32, (30.0 * s) as i32);
             let focused = self.focused == Some(field);
@@ -1090,10 +1205,10 @@ impl SettingsWin {
         }
         widgets::draw_divider(pm, &t, ix, ix + iw, cy);
         cy += 12.0 * s;
-        self.draw_toggle_row(pm, cr, ix, iw, &mut cy, TOG_REC_CURSOR, "Show mouse pointer in recordings", None, self.rec_cursor);
+        self.draw_toggle_row(pm, cr, ix, iw, &mut cy, TOG_REC_CURSOR, i18n::t("Show mouse pointer in recordings"), None, self.rec_cursor);
         *y += card_h + 14.0 * s;
 
-        text::draw(pm, "Recordings never include audio. Press the record hotkey again (or Stop) to finish.", x0 + 4.0 * s, *y, 11.5 * s, false, t.subtext, None);
+        text::draw(pm, i18n::t("Recordings never include audio. Press the record hotkey again (or Stop) to finish."), x0 + 4.0 * s, *y, 11.5 * s, false, t.subtext, None);
         *y += 24.0 * s;
     }
 
@@ -1114,8 +1229,8 @@ impl SettingsWin {
             iw,
             &mut cy,
             TOG_STARTUP,
-            "Start Snap It when I sign in",
-            Some("Adds a shortcut to your Startup folder so hotkeys work right away."),
+            i18n::t("Start Snap It when I sign in"),
+            Some(i18n::t("Adds a shortcut to your Startup folder so hotkeys work right away.")),
             self.start_with_windows,
         );
         self.draw_toggle_row(
@@ -1125,8 +1240,8 @@ impl SettingsWin {
             iw,
             &mut cy,
             TOG_TRAY_CLICK,
-            "Single-click the tray icon to capture a region",
-            Some("Double-click always works. Also handy when hotkeys don't reach Snap It, such as over windows running as administrator."),
+            i18n::t("Single-click the tray icon to capture a region"),
+            Some(i18n::t("Double-click always works. Also handy when hotkeys don't reach Snap It, such as over windows running as administrator.")),
             self.tray_single_click,
         );
         self.draw_toggle_row(
@@ -1136,8 +1251,8 @@ impl SettingsWin {
             iw,
             &mut cy,
             TOG_CTXMENU,
-            "Add Snap It to the Explorer context menu",
-            Some("Right-click image files for \"Edit with Snap It\" and \"Pin with Snap It\"."),
+            i18n::t("Add Snap It to the Explorer context menu"),
+            Some(i18n::t("Right-click image files for \"Edit with Snap It\" and \"Pin with Snap It\".")),
             self.context_menu,
         );
         *y += c1_h + 14.0 * s;
@@ -1152,28 +1267,28 @@ impl SettingsWin {
             iw,
             &mut cy,
             TOG_UPDATE,
-            "Check for new versions at startup",
-            Some("Asks before downloading; updates open in your browser."),
+            i18n::t("Check for new versions at startup"),
+            Some(i18n::t("Asks before downloading; updates open in your browser.")),
             self.update_check,
         );
         cy += 4.0 * s;
-        text::draw(pm, "Release repository (owner/repo)", ix, cy, 12.5 * s, false, t.subtext, None);
+        text::draw(pm, i18n::t("Release repository (owner/repo)"), ix, cy, 12.5 * s, false, t.subtext, None);
         cy += 20.0 * s;
         let chk_w = (106.0 * s) as i32;
         let rr = Rect::new(ix as i32, cy as i32, iw as i32 - chk_w - (8.0 * s) as i32, (32.0 * s) as i32);
         let chk_r = Rect::new(rr.right() + (8.0 * s) as i32, cy as i32, chk_w, (32.0 * s) as i32);
         self.repo.draw(pm, &t, rr, self.focused == Some(Field::Repo), self.hover == Some(Hit::Text(Field::Repo)), s);
-        widgets::draw_button(pm, &t, chk_r, "Check now", None, BtnStyle::Secondary, self.hover == Some(Hit::Btn(BTN_CHECK_NOW)), false, s);
-        self.add(cr, rr, Hit::Text(Field::Repo), "Release repository (owner/repo)", "");
-        self.add(cr, chk_r, Hit::Btn(BTN_CHECK_NOW), "Check for updates now", "");
+        widgets::draw_button(pm, &t, chk_r, i18n::t("Check now"), None, BtnStyle::Secondary, self.hover == Some(Hit::Btn(BTN_CHECK_NOW)), false, s);
+        self.add(cr, rr, Hit::Text(Field::Repo), i18n::t("Release repository (owner/repo)"), "");
+        self.add(cr, chk_r, Hit::Btn(BTN_CHECK_NOW), i18n::t("Check for updates now"), "");
         *y += c2_h + 14.0 * s;
 
         let open_r = Rect::new(x0 as i32, *y as i32, (190.0 * s) as i32, (34.0 * s) as i32);
-        widgets::draw_button(pm, &t, open_r, "Open settings folder", Some(Icon::Folder), BtnStyle::Secondary, self.hover == Some(Hit::Btn(BTN_OPEN_CONFIG)), false, s);
-        self.add(cr, open_r, Hit::Btn(BTN_OPEN_CONFIG), "Open settings folder", "");
+        widgets::draw_button(pm, &t, open_r, i18n::t("Open settings folder"), Some(Icon::Folder), BtnStyle::Secondary, self.hover == Some(Hit::Btn(BTN_OPEN_CONFIG)), false, s);
+        self.add(cr, open_r, Hit::Btn(BTN_OPEN_CONFIG), i18n::t("Open settings folder"), "");
         let bug_r = Rect::new(open_r.right() + (10.0 * s) as i32, *y as i32, (150.0 * s) as i32, (34.0 * s) as i32);
-        widgets::draw_button(pm, &t, bug_r, "Report a bug…", None, BtnStyle::Secondary, self.hover == Some(Hit::Btn(BTN_REPORT_BUG)), false, s);
-        self.add(cr, bug_r, Hit::Btn(BTN_REPORT_BUG), "Report a bug", "Opens a pre-filled GitHub issue in your browser");
+        widgets::draw_button(pm, &t, bug_r, i18n::t("Report a bug…"), None, BtnStyle::Secondary, self.hover == Some(Hit::Btn(BTN_REPORT_BUG)), false, s);
+        self.add(cr, bug_r, Hit::Btn(BTN_REPORT_BUG), i18n::t("Report a bug"), i18n::t("Opens a pre-filled GitHub issue in your browser"));
         *y += 46.0 * s;
     }
 
@@ -1189,6 +1304,9 @@ impl SettingsWin {
             }
             Hit::Text(_) | Hit::Hotkey(_) => {}
             Hit::Seg(SEG_FORMAT, i) => self.format = i.min(SEG_COUNT - 1),
+            Hit::Seg(SEG_LANGUAGE, i) => {
+                self.language_pref = i.min(SEG_COUNT - 1);
+            }
             Hit::Seg(SEG_THEME, i) => {
                 // Preview the choice in every window right away; undone if Settings closes unsaved.
                 self.theme_pref = i.min(SEG_COUNT - 1);
@@ -1207,7 +1325,7 @@ impl SettingsWin {
             Hit::Btn(id) => match id {
                 BTN_SAVE => self.save(w),
                 BTN_CANCEL => w.close(),
-                BTN_BROWSE => self.browse(w.hwnd),
+                BTN_BROWSE => self.browse(Self::owner(w)),
                 BTN_CHECK_NOW => {
                     let repo = self.repo.value.trim().to_string();
                     app::update_settings(|s| s.integration.update_repo = repo);
@@ -1233,7 +1351,7 @@ impl SettingsWin {
     }
 
     fn on_click(&mut self, w: &mut Win, x: i32, y: i32) {
-        if self.chrome.release(w.hwnd, self.client.0, self.scale, x, y) {
+        if self.chrome.release(Self::owner(w), self.client.0, self.scale, x, y) {
             w.invalidate();
             return;
         }
@@ -1293,6 +1411,7 @@ impl SettingsWin {
     }
 }
 
+#[cfg(windows)]
 impl Handler for SettingsWin {
     fn snapshot(&self) -> Option<Pixmap> {
         self.bb.as_ref()?.to_pixmap()
@@ -1539,6 +1658,166 @@ impl Handler for SettingsWin {
                 None
             }
             _ => None,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl MacHandler for SettingsWin {
+    fn snapshot(&self) -> Option<Pixmap> {
+        self.bb.as_ref()?.to_pixmap()
+    }
+
+    fn event(&mut self, w: &mut Win, ev: UiEvent) {
+        match ev {
+            UiEvent::Create | UiEvent::Show | UiEvent::Paint | UiEvent::Resize { .. } => {
+                self.client = w.client_size();
+                self.scale = w.dpi_scale();
+                self.render(w.handle.0);
+                if let Some(bb) = self.bb.as_ref() {
+                    w.present(bb);
+                }
+            }
+            UiEvent::ThemeChanged => {
+                self.theme = theme::current();
+                w.invalidate();
+            }
+            UiEvent::FocusLost => {
+                if matches!(self.focused, Some(Field::Hotkey(_))) {
+                    self.set_focus(None);
+                    w.invalidate();
+                }
+            }
+            UiEvent::FocusGained => {
+                if let (None, Some(Hit::Hotkey(i))) = (self.focused, self.ax.focus.and_then(decode)) {
+                    self.set_focus(Some(Field::Hotkey(i)));
+                    w.invalidate();
+                }
+            }
+            UiEvent::MouseLeave => {
+                self.hover = None;
+                w.invalidate();
+            }
+            UiEvent::MouseMove { x, y, .. } => {
+                let mut dirty = false;
+                if let Some(ti) = self.focused.and_then(|f| self.text_input_mut(f)) {
+                    dirty |= ti.mouse_move(x, y).handled();
+                }
+                let h = self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h);
+                if h != self.hover {
+                    self.hover = h;
+                    dirty = true;
+                }
+                let cur = match self.hover {
+                    Some(Hit::Text(_)) => CursorKind::IBeam,
+                    Some(_) => CursorKind::Hand,
+                    None => CursorKind::Arrow,
+                };
+                w.set_cursor(cur);
+                if dirty {
+                    w.invalidate();
+                }
+            }
+            UiEvent::MouseDown { button: MouseButton::Left, x, y, mods, clicks } => {
+                if let Some((_, Hit::Text(f))) = self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).copied() {
+                    self.focus(Some(key(Hit::Text(f))), false);
+                    if let Some(ti) = self.text_input_mut(f) {
+                        ti.mouse_down(x, y, mods.shift, clicks >= 2);
+                    }
+                    w.invalidate();
+                }
+            }
+            UiEvent::MouseUp { button: MouseButton::Left, x, y, .. } => {
+                if let Some(ti) = self.focused.and_then(|f| self.text_input_mut(f)) {
+                    if ti.dragging() {
+                        ti.mouse_up();
+                        w.invalidate();
+                        return;
+                    }
+                }
+                self.on_click(w, x, y);
+            }
+            UiEvent::Wheel { delta, .. } => {
+                let next = (self.scroll - delta as f32 * 0.6 * self.scale).clamp(0.0, self.max_scroll());
+                if (next - self.scroll).abs() > 0.5 {
+                    self.scroll = next;
+                    w.invalidate();
+                }
+            }
+            UiEvent::KeyDown { key: k, vk, mods, .. } => {
+                let ctrl = mods.primary();
+                let shift = mods.shift;
+                let alt = mods.alt;
+                if vk == VK_TAB && !ctrl && !alt {
+                    let next = self.ax.next(shift);
+                    self.focus(next, true);
+                    w.invalidate();
+                    return;
+                }
+                if let Some(Field::Hotkey(i)) = self.focused {
+                    if k == Key::Escape {
+                        self.set_focus(None);
+                        w.invalidate();
+                        return;
+                    }
+                    if let Some(new_val) = widgets::handle_hotkey_msg(false, vk) {
+                        self.hotkeys[i] = new_val;
+                        w.invalidate();
+                    }
+                    return;
+                }
+                if vk == VK_TAB && ctrl {
+                    let n = TABS.len();
+                    let h = Hit::Nav(if shift { (self.tab + n - 1) % n } else { (self.tab + 1) % n });
+                    self.focus(Some(key(h)), true);
+                    self.activate(w, h);
+                    return;
+                }
+                if let Some(ti) = self.focused.and_then(|f| self.text_input_mut(f)) {
+                    if ti.on_key(vk, ctrl, shift).handled() {
+                        w.invalidate();
+                        return;
+                    }
+                }
+                if k == Key::Escape {
+                    if self.focused.is_some() {
+                        self.set_focus(None);
+                        w.invalidate();
+                    } else {
+                        w.close();
+                    }
+                    return;
+                }
+                if self.control_key(w, vk) {
+                    w.invalidate();
+                }
+            }
+            UiEvent::KeyUp { vk, .. } => {
+                if let Some(Field::Hotkey(i)) = self.focused {
+                    if let Some(new_val) = widgets::handle_hotkey_msg(true, vk) {
+                        self.hotkeys[i] = new_val;
+                        w.invalidate();
+                    }
+                }
+            }
+            UiEvent::Char { ch, .. } => {
+                if let Some(ti) = self.focused.and_then(|f| self.text_input_mut(f)) {
+                    let mut buf = [0u16; 2];
+                    let mut handled = false;
+                    for u in ch.encode_utf16(&mut buf) {
+                        handled |= ti.on_char(*u).handled();
+                    }
+                    if handled {
+                        w.invalidate();
+                    }
+                }
+            }
+            UiEvent::Close => {
+                theme::set_preview(None);
+                widgets::resume_hotkeys();
+                OPEN.with(|o| o.set(0));
+            }
+            _ => {}
         }
     }
 }

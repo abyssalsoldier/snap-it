@@ -20,6 +20,8 @@ serde_json = "1"
 toml = "0.8"
 qrcode = { version = "0.14", default-features = false }
 rqrr = "0.8"
+
+[target.'cfg(windows)'.dependencies]
 # Named directly because `#[windows::core::implement]` (UI Automation providers) expands to it.
 windows-core = "0.61"
 windows = { version = "0.61", features = [
@@ -58,9 +60,81 @@ windows = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-[build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
 embed-manifest = "1.4"
 embed-resource = "3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+block2 = "0.6"
+libc = "0.2"
+objc2-foundation = { version = "0.3", features = [
+    "NSArray",
+    "NSData",
+    "NSDictionary",
+    "NSNotification",
+    "NSObject",
+    "NSPathUtilities",
+    "NSProcessInfo",
+    "NSRunLoop",
+    "NSString",
+    "NSThread",
+    "NSTimer",
+    "NSURL",
+    "NSValue",
+] }
+objc2-core-foundation = { version = "0.3", features = [
+    "CFBase",
+    "CFData",
+    "CFDictionary",
+    "CFNumber",
+    "CFRunLoop",
+    "CFString",
+    "CFCGTypes",
+] }
+objc2-core-graphics = { version = "0.3", features = [
+    "CGColorSpace",
+    "CGDataProvider",
+    "CGEvent",
+    "CGEventTypes",
+    "CGImage",
+] }
+objc2-quartz-core = { version = "0.3", features = [
+    "CALayer",
+    "CATransaction",
+] }
+objc2-app-kit = { version = "0.3", features = [
+    "NSAlert",
+    "NSAppearance",
+    "NSApplication",
+    "NSButton",
+    "NSColor",
+    "NSColorPanel",
+    "NSCursor",
+    "NSDragging",
+    "NSEvent",
+    "NSGraphics",
+    "NSGraphicsContext",
+    "NSImage",
+    "NSMenu",
+    "NSMenuItem",
+    "NSOpenPanel",
+    "NSPanel",
+    "NSResponder",
+    "NSSavePanel",
+    "NSScreen",
+    "NSSound",
+    "NSStatusBar",
+    "NSStatusItem",
+    "NSText",
+    "NSTextField",
+    "NSView",
+    "NSWindow",
+    "NSWorkspace",
+    "block2",
+    "objc2-uniform-type-identifiers",
+] }
+objc2-uniform-type-identifiers = { version = "0.3", features = ["UTType"] }
 
 [lints]
 workspace = true

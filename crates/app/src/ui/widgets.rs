@@ -9,9 +9,20 @@ use std::cell::Cell;
 use snapit_gfx::effects::rounded_rect;
 use snapit_gfx::tiny_skia::{FillRule, LineCap, PathBuilder, PixmapMut, Stroke, Transform};
 use snapit_gfx::{text, Rect, Rgba};
+#[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
 };
+#[cfg(not(windows))]
+mod mod_bits {
+    pub struct Mod(pub u32);
+    pub const MOD_ALT: Mod = Mod(crate::hotkeys::MOD_ALT_BIT);
+    pub const MOD_CONTROL: Mod = Mod(crate::hotkeys::MOD_CTRL_BIT);
+    pub const MOD_SHIFT: Mod = Mod(crate::hotkeys::MOD_SHIFT_BIT);
+    pub const MOD_WIN: Mod = Mod(crate::hotkeys::MOD_SUPER_BIT);
+}
+#[cfg(not(windows))]
+use mod_bits::{MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
 
 use super::icons::{self, Icon};
 use super::theme::Theme;
@@ -311,10 +322,12 @@ fn is_modifier(vk: u32) -> bool {
     matches!(vk, 0x10 | 0x11 | 0x12 | 0xA0..=0xA5 | 0x5B | 0x5C)
 }
 
+#[cfg(windows)]
 fn key_down(vk: i32) -> bool {
     unsafe { GetKeyState(vk) < 0 }
 }
 
+#[cfg(windows)]
 pub fn current_mods() -> u32 {
     let mut m = 0;
     if key_down(0x11) {
@@ -327,6 +340,25 @@ pub fn current_mods() -> u32 {
         m |= MOD_SHIFT.0;
     }
     if key_down(0x5B) || key_down(0x5C) {
+        m |= MOD_WIN.0;
+    }
+    m
+}
+
+#[cfg(target_os = "macos")]
+pub fn current_mods() -> u32 {
+    let md = super::platform::mac::current_modifiers();
+    let mut m = 0;
+    if md.ctrl {
+        m |= MOD_CONTROL.0;
+    }
+    if md.alt {
+        m |= MOD_ALT.0;
+    }
+    if md.shift {
+        m |= MOD_SHIFT.0;
+    }
+    if md.meta {
         m |= MOD_WIN.0;
     }
     m
@@ -476,9 +508,18 @@ mod tests {
     fn recorded_chords_round_trip() {
         let ctrl_shift = MOD_CONTROL.0 | MOD_SHIFT.0;
         assert_eq!(chord_for(ctrl_shift, 0x2C).unwrap().display(), "Ctrl+Shift+PrintScreen");
-        assert_eq!(chord_for(MOD_ALT.0, 0x70).unwrap().display(), "Alt+F1");
-        assert_eq!(chord_for(0, 0x2C).unwrap().display(), "PrintScreen");
-        assert_eq!(chord_for(MOD_WIN.0 | MOD_SHIFT.0, b'S' as u32).unwrap().display(), "Shift+Win+S");
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(chord_for(MOD_ALT.0, 0x70).unwrap().display(), "Option+F1");
+            assert_eq!(chord_for(0, 0x2C).unwrap().display(), "PrintScreen");
+            assert_eq!(chord_for(MOD_WIN.0 | MOD_SHIFT.0, b'S' as u32).unwrap().display(), "Shift+Cmd+S");
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(chord_for(MOD_ALT.0, 0x70).unwrap().display(), "Alt+F1");
+            assert_eq!(chord_for(0, 0x2C).unwrap().display(), "PrintScreen");
+            assert_eq!(chord_for(MOD_WIN.0 | MOD_SHIFT.0, b'S' as u32).unwrap().display(), "Shift+Win+S");
+        }
         assert!(chord_for(MOD_CONTROL.0, 0x11).is_none());
         assert!(chord_for(0, 0xFF).is_none());
     }
